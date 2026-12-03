@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 HOME = os.path.expanduser("~")
 PROJECTS_FILE = os.environ.get("BOARD_PROJECTS", os.path.join(HOME, ".claude", "kickoff-projects.txt"))
@@ -33,19 +34,26 @@ SECTIONS = [
     ("do", "やる"),
     ("ask", "質問"),
     ("later", "手が空いたら"),
+    ("meet", "会議"),
 ]
 # ボードの区画。最初の「いま対応する」は上の段に置き、期限が今日までのカードが、節に関係なく集まる。
-# 残りは、下の段に列として並べる
+# 「会議の準備」は、その下の段に置き、カードがあるときだけ出す。残りは、下の段に列として並べる
 COLUMNS = [
     ("now", "いま対応する", "期限が今日まで、または過ぎたもの"),
+    ("meet", "会議の準備", "会議ごとの最新の資料。日時の近い順"),
     ("do", "自分の番", "自分がやる・決める"),
     ("ask", "質問に答える", "Claude からの質問"),
     ("wait", "相手の番", "相手の回答待ち"),
     ("later", "手が空いたら", "急がないもの"),
 ]
 ORIGIN_LABEL = {"wait": "相手の番 → 催促する", "do": "自分の番", "ask": "質問に答える", "later": "手が空いたら"}
-SECTION_NAMES = {"wait": "相手の回答待ち", "do": "自分がやる・決める", "ask": "Claude からの質問", "later": "手が空いたら"}
-FIELD_ORDER = ["相手", "課題", "場所", "期限", "最後の動き", "次にやること", "メモ"]
+SECTION_NAMES = {"wait": "相手の回答待ち", "do": "自分がやる・決める", "ask": "Claude からの質問", "later": "手が空いたら",
+                 "meet": "会議の準備"}
+FIELD_ORDER = ["相手", "課題", "場所", "期限", "最後の動き", "次にやること", "メモ", "日時", "資料", "常設"]
+# 上の段に、横に並べて置く区画
+TOP_COLUMNS = ("now", "meet")
+# 「会議の準備」のカードの「日時」。日付がなくても、「毎週木曜」のように曜日があれば、次の開催日を計算する
+WEEKLY_RE = re.compile(r"毎週\s*([月火水木金土日])")
 # ファイルの先頭(最初の節より前)に書く「課題のリンク: URL の頭」。この後ろに課題キーをつなげて、リンクにする
 ISSUE_BASE_RE = re.compile(r"^課題のリンク[::]\s*(https?://\S+)\s*$")
 DATE_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
@@ -119,7 +127,7 @@ def parse(path):
             n = re.match(r"^#(\d+)\s+(.+)$", title)
             if n:
                 no, title = int(n.group(1)), n.group(2).strip()
-            card = {"column": column, "no": no, "title": title, "fields": {}, "notes": [], "items": []}
+            card = {"column": column, "no": no, "title": title, "fields": {}, "notes": [], "items": [], "docs": []}
             cards.append(card)
             continue
         m = re.match(r"^\s+[-*]\s+(.+)$", line)
@@ -136,7 +144,11 @@ def parse(path):
                 })
                 continue
             kv = re.match(r"^([^::]{1,12})[::]\s*(.*)$", body)
-            if kv and kv.group(1).strip() in FIELD_ORDER:
+            if kv and kv.group(1).strip() == "資料":
+                # 「資料」の行は、2 つ以上書ける
+                if kv.group(2).strip():
+                    card["docs"].append(kv.group(2).strip())
+            elif kv and kv.group(1).strip() in FIELD_ORDER:
                 card["fields"][kv.group(1).strip()] = kv.group(2).strip()
             else:
                 card["notes"].append(body)
@@ -179,14 +191,95 @@ def collect():
         cards = parse(src)
         for c in cards:
             c["project"] = name
+            c["root"] = root
             # カードの期限は、「期限」の行と、済んでいない項目の期限のうち、いちばん近い日
             dues = [find_date(c["fields"].get("期限"))]
             dues += [i["due"] for i in c["items"] if not i["done"]]
             dues = [d for d in dues if d is not None]
             c["due"] = min(dues) if dues else None
+            if c["column"] == "meet":
+                # 会議の日時は、期限ではない。「いま対応する」には移さない
+                c["due"] = None
+                c["when"] = meeting_date(c, datetime.date.today())
             c["moved"] = find_date(c["fields"].get("最後の動き"))
         projects.append({"name": name, "root": root, "cards": cards})
     return projects
+
+
+def is_regular(card):
+    """常設のカード(「常設: はい」)か。会議が終わっても消さない。"""
+    return (card["fields"].get("常設") or "").strip() not in ("", "いいえ", "no", "No")
+
+
+def meeting_date(card, today):
+    """会議の日。「日時」に日付があればその日、「毎週木曜」のように曜日があれば、今日以降でいちばん近いその曜日。"""
+    raw = card["fields"].get("日時") or ""
+    day = find_date(raw)
+    if day is not None:
+        return day
+    m = WEEKLY_RE.search(raw)
+    if m:
+        return today + datetime.timedelta(days=(WEEKDAYS.index(m.group(1)) - today.weekday()) % 7)
+    return None
+
+
+def meeting_label(card, today):
+    """会議のカードに出す日時。日付は「12/3(木)」の形に直し、今日までの日数を添える。"""
+    raw = (card["fields"].get("日時") or "").strip()
+    if not raw:
+        return '<span class="nodue">日時 未設定</span>'
+    when = card.get("when")
+    if when is None:
+        return '<span class="nodue">%s</span>' % esc(raw)
+    short = "%d/%d(%s)" % (when.month, when.day, WEEKDAYS[when.weekday()])
+    weekly = find_date(raw) is None
+    text = raw if weekly else DATE_RE.sub(short, raw, count=1)
+    days = (when - today).days
+    if days == 0:
+        return '<span class="due late">%s ・ 今日</span>' % esc(text)
+    if days < 0:
+        note = "日時を直す" if is_regular(card) else "終わったら消す"
+        return '<span class="due late">%s ・ %d 日前(%s)</span>' % (esc(text), -days, note)
+    if weekly:
+        return '<span class="due">%s ・ 次は %s、あと %d 日</span>' % (esc(text), short, days)
+    return '<span class="due">%s ・ あと %d 日</span>' % (esc(text), days)
+
+
+def doc_link(card, doc):
+    """「資料」の行を、押すと開くリンクにする。プロジェクトの中にあるファイルだけをリンクにする。"""
+    if URL_RE.fullmatch(doc):
+        return '<span class="doc">資料を開く:%s</span>' % linkify(doc)
+    path = doc.strip("`")
+    root = os.path.realpath(card["root"])
+    full = os.path.realpath(os.path.join(root, path))
+    if not full.startswith(root + os.sep) or not os.path.isfile(full):
+        return '<span class="doc nodoc">資料: %s(ファイルがありません)</span>' % esc(path)
+    url = "file://" + urllib.parse.quote(full)
+    return '<span class="doc">資料を開く:<a href="%s" target="_blank" rel="noopener">%s</a></span>' % (
+        esc(url), esc(os.path.basename(full)))
+
+
+def render_meeting(card, today):
+    """会議のカード。件名、日時、資料のリンクを、開かなくても見える形で出す。"""
+    f = card["fields"]
+    no = '<span class="no">%d 番</span>' % card["no"] if card["no"] is not None else ""
+    tag = '<span class="tag">常設</span>' if is_regular(card) else ""
+    rows = [meeting_label(card, today)]
+    rows.extend(doc_link(card, d) for d in card["docs"])
+    if not card["docs"]:
+        rows.append("資料は、まだありません")
+    who = " / ".join(linkify(f[k]) for k in ("相手", "場所") if f.get(k))
+    if who:
+        rows.append(who)
+    if f.get("次にやること"):
+        rows.append("次にやること: " + linkify(f["次にやること"]))
+    if f.get("メモ"):
+        rows.append(linkify(f["メモ"]))
+    rows.extend(render_item(i, today) for i in card["items"])
+    rows.extend(linkify(n) for n in card["notes"])
+    return '<div class="card" data-project="%s"><span class="proj">%s</span>%s%s<b>%s</b>%s</div>' % (
+        esc(card["project"]), esc(card["project"]), no, tag, linkify(card["title"]),
+        "".join('<span class="meta">%s</span>' % r for r in rows))
 
 
 def is_late(card, today):
@@ -265,6 +358,8 @@ def moved_label(card, today):
 
 
 def render_card(card, today):
+    if card["column"] == "meet":
+        return render_meeting(card, today)
     f = card["fields"]
     late = " is-late" if is_late(card, today) else ""
     # 閉じていても見えるのは、件名と、だれの番か・期限だけ。残りは、カードを押すと開く
@@ -306,12 +401,13 @@ def render_card(card, today):
 
 def sort_key(card):
     # 期限のあるものを期限の早い順に、期限のないものはそのあとに、書かれた順で並べる
-    return (0, card["due"].toordinal()) if card["due"] else (1, 0)
+    day = card.get("when") if card["column"] == "meet" else card["due"]
+    return (0, day.toordinal()) if day else (1, 0)
 
 
 CSS = """
-:root{--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--sub:#57606a;--line:#d0d7de;--now:#c0392b;--wait:#b8641a;--do:#0969da;--ask:#8250df;--later:#57606a;--late:#c0392b;--latebg:#fdecea}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--sub:#9da7b3;--line:#30363d;--now:#e0675a;--wait:#e09a4f;--do:#4493f8;--ask:#a371f7;--later:#9da7b3;--late:#e0675a;--latebg:#3a1d1a}}
+:root{--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--sub:#57606a;--line:#d0d7de;--now:#c0392b;--wait:#b8641a;--do:#0969da;--ask:#8250df;--later:#57606a;--meet:#1a7f37;--late:#c0392b;--latebg:#fdecea}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--sub:#9da7b3;--line:#30363d;--now:#e0675a;--wait:#e09a4f;--do:#4493f8;--ask:#a371f7;--later:#9da7b3;--meet:#3fb950;--late:#e0675a;--latebg:#3a1d1a}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;font-size:14px;line-height:1.6}
 main{max-width:1280px;margin:0 auto;padding:20px 16px 48px}
@@ -344,6 +440,9 @@ h1{font-size:1.3em;margin:0 0 4px}
 .due{font-weight:700;color:var(--c)}
 .due.late{color:var(--late)}
 .issue{white-space:nowrap}
+.tag{display:inline-block;font-size:.78em;color:var(--sub);border:1px solid var(--line);border-radius:999px;padding:0 8px;margin:0 0 4px 6px}
+.doc{font-weight:700;color:var(--fg)}
+.doc.nodoc{font-weight:400;color:var(--sub)}
 .item{display:block;padding-left:1.4em;text-indent:-1.4em}
 .item.done{text-decoration:line-through;opacity:.6}
 .empty{color:var(--sub);font-size:.9em}
@@ -365,6 +464,7 @@ JS = """
       var n=0;col.querySelectorAll('.card').forEach(function(c){if(c.style.display!=='none')n++});
       col.querySelector('h2 span').textContent=n+' 件';
       var e=col.querySelector('.empty');if(e)e.style.display=n?'none':'';
+      if(col.classList.contains('opt'))col.style.display=n?'':'none';
     });
   }
   function pick(name){
@@ -431,15 +531,21 @@ def render(projects, now):
         parts.append('<div class="filters">%s</div>' % "".join(buttons))
     if not projects:
         parts.append('<p class="empty">タスクボード.md のあるプロジェクトが、まだありません。</p>')
-    for i, (key, title, desc) in enumerate(COLUMNS):
+    opened = False
+    for key, title, desc in COLUMNS:
         col = sorted((c for c in cards if board_column(c, today) == key), key=sort_key)
+        if key == "meet" and not col:
+            continue  # 会議のカードがなければ、節ごと出さない
+        if key not in TOP_COLUMNS and not opened:
+            parts.append('<div class="cols">')
+            opened = True
         body = "".join(render_card(c, today) for c in col)
-        body += '<p class="empty"%s>なし</p>' % (' style="display:none"' if col else "")
+        if key != "meet":
+            body += '<p class="empty"%s>なし</p>' % (' style="display:none"' if col else "")
+        cls = (" top" if key in TOP_COLUMNS else "") + (" opt" if key == "meet" else "")
         parts.append('<section class="col%s" style="--c:var(--%s)"><h2>%s <span>%d 件</span></h2>'
                      '<p class="desc">%s</p><div class="cards">%s</div></section>' % (
-                         " top" if i == 0 else "", key, title, len(col), desc, body))
-        if i == 0:
-            parts.append('<div class="cols">')
+                         cls, key, title, len(col), desc, body))
     script = JS.replace("RELOAD_MS", str(RELOAD_SECONDS * 1000))
     parts.append("</div></main><script>%s</script></body></html>\n" % script)
     return "\n".join(parts)
@@ -511,6 +617,15 @@ def hook_start():
         lines = []
         for c in p["cards"]:
             no = "%d 番" % c["no"] if c["no"] is not None else "番号なし"
+            if c["column"] == "meet":
+                info = ["日時 " + (c["fields"].get("日時") or "未設定")]
+                if is_regular(c):
+                    info.append("常設")
+                elif c.get("when") is not None and c["when"] < today:
+                    info.append("日時を過ぎている。会議が終わっていれば消す")
+                info.append("資料 " + ("、".join(c["docs"]) or "なし"))
+                lines.append("- %s [%s] %s(%s)" % (no, SECTION_NAMES["meet"], c["title"], "、".join(info)))
+                continue
             if c["due"] is None:
                 due = "期限なし"
             elif is_late(c, today):

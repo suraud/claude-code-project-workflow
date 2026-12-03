@@ -45,7 +45,9 @@ COLUMNS = [
 ]
 ORIGIN_LABEL = {"wait": "相手の番 → 催促する", "do": "自分の番", "ask": "質問に答える", "later": "手が空いたら"}
 SECTION_NAMES = {"wait": "相手の回答待ち", "do": "自分がやる・決める", "ask": "Claude からの質問", "later": "手が空いたら"}
-FIELD_ORDER = ["相手", "場所", "期限", "最後の動き", "次にやること", "メモ"]
+FIELD_ORDER = ["相手", "課題", "場所", "期限", "最後の動き", "次にやること", "メモ"]
+# ファイルの先頭(最初の節より前)に書く「課題のリンク: URL の頭」。この後ろに課題キーをつなげて、リンクにする
+ISSUE_BASE_RE = re.compile(r"^課題のリンク[::]\s*(https?://\S+)\s*$")
 DATE_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
 # 項目の行: 字下げした「- [ ] 文」「- [x] 文」。文の中の「(期限: 2026-01-15)」が、その項目の期限になる
 ITEM_RE = re.compile(r"^\[([ xX])\]\s+(.+)$")
@@ -84,6 +86,7 @@ def parse(path):
     except OSError:
         return cards
     in_comment = False
+    issue_base = None
     for line in lines:
         if in_comment:
             if "-->" in line:
@@ -102,6 +105,11 @@ def parse(path):
                         column = key
                         break
             continue
+        if column is None and issue_base is None:
+            m = ISSUE_BASE_RE.match(line.strip())
+            if m:
+                issue_base = m.group(1)
+                continue
         if column is None or not line.strip():
             continue
         m = re.match(r"^[-*]\s+(?:\[[ xX]\]\s+)?(.+)$", line)
@@ -132,7 +140,32 @@ def parse(path):
                 card["fields"][kv.group(1).strip()] = kv.group(2).strip()
             else:
                 card["notes"].append(body)
+    for c in cards:
+        c["issue_base"] = issue_base
     return cards
+
+
+def issue_keys(card):
+    """「課題」の行を、課題キーの一覧にする。区切りは「、」とカンマ。"""
+    raw = card["fields"].get("課題") or ""
+    return [k.strip() for k in re.split(r"[、,,]", raw) if k.strip()]
+
+
+def issue_links(card):
+    """課題キーを、ボードに出す形にする。URL の頭が分かればリンクに、分からなければ文字のままにする。"""
+    out = []
+    for key in issue_keys(card):
+        if URL_RE.fullmatch(key):
+            url, label = key, key.rstrip("/").rsplit("/", 1)[-1] or key
+        elif card.get("issue_base"):
+            url, label = card["issue_base"] + key, key
+        else:
+            url, label = None, key
+        if url:
+            out.append('<a class="issue" href="%s" target="_blank" rel="noopener">%s</a>' % (esc(url), esc(label)))
+        else:
+            out.append('<span class="issue">%s</span>' % esc(label))
+    return out
 
 
 def collect():
@@ -244,6 +277,7 @@ def render_card(card, today):
     due = due_label(card, today)
     if due:
         head.append(due)
+    head.extend(issue_links(card))
     rows = []
     who = " / ".join(linkify(f[k]) for k in ("相手", "場所") if f.get(k))
     if who:
@@ -309,6 +343,7 @@ h1{font-size:1.3em;margin:0 0 4px}
 .meta{display:block;color:var(--sub);font-size:.88em}
 .due{font-weight:700;color:var(--c)}
 .due.late{color:var(--late)}
+.issue{white-space:nowrap}
 .item{display:block;padding-left:1.4em;text-indent:-1.4em}
 .item.done{text-decoration:line-through;opacity:.6}
 .empty{color:var(--sub);font-size:.9em}
@@ -484,6 +519,8 @@ def hook_start():
                 due = "期限 %s" % c["due"].isoformat()
             if c["items"]:
                 due += "、項目 " + progress_label(c)
+            if issue_keys(c):
+                due += "、課題 " + "、".join(issue_keys(c))
             lines.append("- %s [%s] %s(%s)" % (no, SECTION_NAMES[c["column"]], c["title"], due))
         msg = ("このプロジェクトのタスクボード(%s)のカードです。利用者が動く・待つことの一覧で、"
                "書き換えの決まりは ~/.claude/skills/00-board/format.md にあります。"

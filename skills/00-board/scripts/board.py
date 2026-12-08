@@ -260,14 +260,15 @@ def doc_link(card, doc):
 
 
 def render_meeting(card, today):
-    """会議のカード。件名、日時、資料のリンクを、開かなくても見える形で出す。"""
+    """会議のカード。件名、日時、資料のリンクは、開かなくても見える。残りは、カードを押すと開く。"""
     f = card["fields"]
     no = '<span class="no">%d 番</span>' % card["no"] if card["no"] is not None else ""
     tag = '<span class="tag">常設</span>' if is_regular(card) else ""
-    rows = [meeting_label(card, today)]
-    rows.extend(doc_link(card, d) for d in card["docs"])
+    head = [meeting_label(card, today)]
+    head.extend(doc_link(card, d) for d in card["docs"])
     if not card["docs"]:
-        rows.append("資料は、まだありません")
+        head.append("資料は、まだありません")
+    rows = []
     who = " / ".join(linkify(f[k]) for k in ("相手", "場所") if f.get(k))
     if who:
         rows.append(who)
@@ -277,9 +278,16 @@ def render_meeting(card, today):
         rows.append(linkify(f["メモ"]))
     rows.extend(render_item(i, today) for i in card["items"])
     rows.extend(linkify(n) for n in card["notes"])
-    return '<div class="card" data-project="%s"><span class="proj">%s</span>%s%s<b>%s</b>%s</div>' % (
-        esc(card["project"]), esc(card["project"]), no, tag, linkify(card["title"]),
-        "".join('<span class="meta">%s</span>' % r for r in rows))
+    top = '<span class="proj">%s</span>%s%s<b>%s</b>%s' % (
+        esc(card["project"]), no, tag, linkify(card["title"]),
+        "".join('<span class="meta">%s</span>' % r for r in head))
+    attrs = 'class="card" data-project="%s"' % esc(card["project"])
+    if not rows:
+        return "<div %s>%s</div>" % (attrs, top)
+    key = "%s#%s" % (card["project"], card["no"] if card["no"] is not None else card["title"])
+    more = "".join('<div class="meta">%s</div>' % r for r in rows)
+    return '<details %s data-key="%s"><summary>%s</summary><div class="more">%s</div></details>' % (
+        attrs, esc(key), top, more)
 
 
 def is_late(card, today):
@@ -390,6 +398,8 @@ def render_card(card, today):
     top = '<span class="proj">%s</span>%s<b>%s</b>' % (esc(card["project"]), no, linkify(card["title"]))
     if head:
         top += '<span class="meta">%s</span>' % " ・ ".join(head)
+    # 資料は、カードを開かなくても押せるように、期限の下に 1 つ 1 行で出す
+    top += "".join('<span class="meta">%s</span>' % doc_link(card, d) for d in card["docs"])
     attrs = 'class="card%s" data-project="%s"' % (late, esc(card["project"]))
     if not rows:
         return "<div %s>%s</div>" % (attrs, top)

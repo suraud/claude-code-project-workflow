@@ -421,12 +421,24 @@ CSS = """
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;font-size:14px;line-height:1.6}
 main{max-width:1280px;margin:0 auto;padding:20px 16px 48px}
-h1{font-size:1.3em;margin:0 0 4px}
+h1{font-size:1.3em;margin:0}
+.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 4px}
 .sub{color:var(--sub);font-size:.9em;margin:0 0 12px}
-.filters{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 16px}
-.filters .gap{flex:1}
-.filters button{font:inherit;font-size:.9em;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:3px 12px;cursor:pointer}
-.filters button.on{background:var(--do);border-color:var(--do);color:#fff}
+.filters{margin:0 0 16px}
+.filters .row{display:flex;gap:6px;align-items:flex-start;margin:0 0 6px}
+.filters .tab{font:inherit;font-size:.9em;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:3px 12px;cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}
+.filters .tab.on{background:var(--do);border-color:var(--do);color:#fff}
+.filters .tab[draggable=true]{cursor:grab}
+.filters .tab.moving{opacity:.4}
+.filters .tab{flex:none}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-width:24px;min-height:30px}
+#tabs-shown{flex:1}
+.tabs.hidden{flex:1;border:1px dashed var(--line);border-radius:8px;padding:2px 10px}
+#toggle-all{flex:none;font:inherit;font-size:.85em;color:var(--sub);background:transparent;border:1px solid var(--line);border-radius:6px;padding:3px 10px;cursor:pointer;white-space:nowrap}
+#toggle-all:hover{color:var(--fg);border-color:var(--sub)}
+.tabs.hidden .name{color:var(--sub);font-size:.85em}
+.tabs.hidden .tab:not(.on){opacity:.6}
+.filters.dragging .tabs.hidden{border-color:var(--do);background:var(--card)}
 .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;align-items:start}
 .top{margin:0 0 20px}
 .top .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:0 14px;align-items:start}
@@ -462,14 +474,45 @@ a{color:var(--do)}
 JS = """
 (function(){
   var KEY='board-project';
-  var buttons=document.querySelectorAll('.filters button[data-project]');
+  var buttons=document.querySelectorAll('.filters .tab');
+  // タブの並び順と、非表示にしたプロジェクトは、ブラウザが覚える
+  var ORDER='board-order',HIDDEN='board-hidden';
+  var bar=document.querySelector('.filters');
+  var shown=document.getElementById('tabs-shown'),hid=document.getElementById('tabs-hidden');
+  var cur='';
+  function list(k){try{var v=JSON.parse(localStorage.getItem(k)||'[]');return Array.isArray(v)?v:[]}catch(e){return []}}
+  function names(box){var a=[];if(box)box.querySelectorAll('.tab').forEach(function(b){a.push(b.dataset.project)});return a}
+  function store(){
+    try{
+      localStorage.setItem(ORDER,JSON.stringify(names(shown).concat(names(hid))));
+      localStorage.setItem(HIDDEN,JSON.stringify(names(hid)));
+    }catch(e){}
+  }
+  if(shown&&hid){
+    var tabs={},order=list(ORDER),gone=list(HIDDEN);
+    shown.querySelectorAll('.tab').forEach(function(b){tabs[b.dataset.project]=b});
+    // 覚えていた順に並べる。順番を覚えていないもの(新しいプロジェクト)は、表示している側の末尾に置く
+    var seq=order.filter(function(n){return tabs[n]});
+    Object.keys(tabs).forEach(function(n){if(seq.indexOf(n)<0)seq.push(n)});
+    seq.forEach(function(n){(gone.indexOf(n)>=0?hid:shown).appendChild(tabs[n])});
+  }
   function load(){try{return localStorage.getItem(KEY)||''}catch(e){return ''}}
   function save(v){try{localStorage.setItem(KEY,v)}catch(e){}}
   function apply(name){
+    cur=name;
+    var gone={};names(hid).forEach(function(n){gone[n]=1});
     buttons.forEach(function(b){b.classList.toggle('on',b.dataset.project===name)});
+    // 「すべて」には、非表示のプロジェクトを出さない。非表示のタブを選べば、そのプロジェクトだけ出る
+    var total=0;
     document.querySelectorAll('.card').forEach(function(c){
-      c.style.display=(!name||c.dataset.project===name)?'':'none';
+      if(!gone[c.dataset.project])total++;
+      c.style.display=(name?c.dataset.project===name:!gone[c.dataset.project])?'':'none';
     });
+    if(shown){
+      var np=document.getElementById('n-projects'),nc=document.getElementById('n-cards');
+      if(np)np.textContent=names(shown).length;
+      if(nc)nc.textContent=total;
+    }
     document.querySelectorAll('.col').forEach(function(col){
       var n=0;col.querySelectorAll('.card').forEach(function(c){if(c.style.display!=='none')n++});
       col.querySelector('h2 span').textContent=n+' 件';
@@ -483,7 +526,43 @@ JS = """
     apply(name);
     label();
   }
-  buttons.forEach(function(b){b.addEventListener('click',function(){pick(b.dataset.project)})});
+  buttons.forEach(function(b){
+    b.addEventListener('click',function(){pick(b.dataset.project)});
+    b.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();pick(b.dataset.project)}});
+  });
+  // タブをドラッグして並べ替える。「非表示」の枠に落とすと隠れ、枠から出すと戻る
+  var drag=null;
+  function before(box,x,y){
+    var els=box.querySelectorAll('.tab');
+    for(var i=0;i<els.length;i++){
+      if(els[i]===drag)continue;
+      var r=els[i].getBoundingClientRect();
+      if(y<r.top||(y<=r.bottom&&x<r.left+r.width/2))return els[i];
+    }
+    return null;
+  }
+  if(shown&&hid){
+    [shown,hid].forEach(function(box){
+      box.addEventListener('dragover',function(e){
+        if(!drag)return;
+        e.preventDefault();
+        var hit=before(box,e.clientX,e.clientY);
+        if(drag.parentNode!==box||drag.nextElementSibling!==hit)box.insertBefore(drag,hit);
+      });
+      box.addEventListener('drop',function(e){e.preventDefault()});
+    });
+    buttons.forEach(function(b){
+      if(!b.draggable)return;
+      b.addEventListener('dragstart',function(e){
+        drag=b;b.classList.add('moving');bar.classList.add('dragging');
+        try{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',b.dataset.project)}catch(x){}
+      });
+      b.addEventListener('dragend',function(){
+        drag=null;b.classList.remove('moving');bar.classList.remove('dragging');
+        store();apply(cur);label();
+      });
+    });
+  }
   var want='';
   try{want=decodeURIComponent(location.hash.slice(1))}catch(e){}
   if(!want)want=load();
@@ -515,7 +594,9 @@ JS = """
   });
   label();
   // 開いたままで読み直す。絞り込みは、アドレスの # と保存した値の両方から戻す
-  setTimeout(function(){location.reload()},RELOAD_MS);
+  // ドラッグの途中では読み直さない
+  function reload(){if(drag){setTimeout(reload,5000)}else{location.reload()}}
+  setTimeout(reload,RELOAD_MS);
 })();
 """
 
@@ -527,18 +608,31 @@ def render(projects, now):
         '<!doctype html>\n<html lang="ja"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         "<title>タスクボード</title><style>%s</style></head><body><main>" % CSS,
-        "<h1>タスクボード</h1>",
-        '<p class="sub">%s 時点 ・ %d プロジェクト ・ %d 件。カードを押すと、詳細が開きます。開いたままで、%d 秒ごとに読み直します。</p>' % (
-            now.strftime("%Y-%m-%d %H:%M"), len(projects), len(cards), RELOAD_SECONDS),
+        # 「詳細を開く」は、すべてのカードに効く。プロジェクトを選ぶタブとは離して、見出しの行の右端に置く
+        '<div class="head"><h1>タスクボード</h1>%s</div>' % (
+            '<button id="toggle-all">詳細を開く</button>' if cards else ""),
+        '<p class="sub">%s 時点 ・ <span id="n-projects">%d</span> プロジェクト ・ <span id="n-cards">%d</span> 件。'
+        'カードを押すと、詳細が開きます。開いたままで、%d 秒ごとに読み直します。%s</p>' % (
+            now.strftime("%Y-%m-%d %H:%M"), len(projects), len(cards), RELOAD_SECONDS,
+            "タブは、ドラッグで並べ替えられます。「非表示」の枠に入れたプロジェクトは、「すべて」に出ません。"
+            if len(projects) > 1 else ""),
     ]
     buttons = []
     if len(projects) > 1:
-        buttons.append('<button data-project="">すべて</button>')
-        buttons += ['<button data-project="%s">%s</button>' % (esc(p["name"]), esc(p["name"])) for p in projects]
-    if cards:
-        buttons.append('<span class="gap"></span><button id="toggle-all">詳細を開く</button>')
+        # 並び順と非表示は、ブラウザが覚える。ここでは、一覧の順にすべてを表示の側に並べる
+        tab = '<span class="tab" role="button" tabindex="0"%s data-project="%s">%s</span>'
+        buttons.append(tab % ("", "", "すべて"))
+        buttons.append('<span class="tabs" id="tabs-shown">%s</span>' % "".join(
+            tab % (' draggable="true"', esc(p["name"]), esc(p["name"])) for p in projects))
+    rows = []
     if buttons:
-        parts.append('<div class="filters">%s</div>' % "".join(buttons))
+        rows.append('<div class="row">%s</div>' % "".join(buttons))
+    if len(projects) > 1:
+        # 「非表示」の枠は、タブの次の行に出す
+        rows.append('<div class="row"><span class="tabs hidden" id="tabs-hidden">'
+                    '<span class="name">非表示</span></span></div>')
+    if rows:
+        parts.append('<div class="filters">%s</div>' % "".join(rows))
     if not projects:
         parts.append('<p class="empty">タスクボード.md のあるプロジェクトが、まだありません。</p>')
     opened = False

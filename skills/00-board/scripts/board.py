@@ -515,6 +515,10 @@ def render_row(card, today):
         lines.append('<span class="rnext">%s</span>' % esc(f["次にやること"]))
     # 資料は、詳細を出さなくても押せるように、一覧にも出す
     lines.extend(doc_link(card, d) for d in card["docs"])
+    # 課題の番号も、一覧に出す。押すと、課題が開く
+    keys = issue_keys(card)
+    if keys:
+        lines.append('<span class="rkeys">%s</span>' % " ".join(issue_chip(card, k) for k in keys))
     tag = '<span class="tag">常設</span>' if card["column"] == "meet" and is_regular(card) else ""
     return ('<div class="row%s" role="button" tabindex="0" data-key="%s" data-project="%s">'
             '<span class="rhead"><span class="proj">%s</span>%s%s</span><b>%s</b>%s</div>') % (
@@ -610,6 +614,8 @@ a{color:var(--do)}
 .rline{display:block;color:var(--sub);font-size:.86em}
 .rnext{display:block;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rnext::before{content:"→ ";color:var(--sub)}
+.rkeys{display:block;margin-top:2px}
+.rkeys .chip{margin-right:2px;background:var(--card)}
 body.one .row .proj{display:none}
 body.one .row .no{margin-left:0}
 .proj{display:inline-block;font-size:.76em;color:var(--sub);border:1px solid var(--line);border-radius:4px;padding:0 6px}

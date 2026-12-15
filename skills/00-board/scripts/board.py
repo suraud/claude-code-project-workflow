@@ -49,9 +49,10 @@ COLUMNS = [
 ORIGIN_LABEL = {"wait": "相手の番 → 催促する", "do": "自分の番", "ask": "質問に答える", "later": "手が空いたら"}
 SECTION_NAMES = {"wait": "相手の回答待ち", "do": "自分がやる・決める", "ask": "Claude からの質問", "later": "手が空いたら",
                  "meet": "会議の準備"}
-FIELD_ORDER = ["相手", "課題", "場所", "期限", "最後の動き", "次にやること", "メモ", "日時", "資料", "常設"]
-# 上の段に、横に並べて置く区画
-TOP_COLUMNS = ("now", "meet")
+FIELD_ORDER = ["相手", "課題", "課題の期限日", "場所", "期限", "最後の動き", "次にやること", "メモ", "日時", "資料", "常設"]
+# 1〜2 文で書く行。これより長いと、書き換えたときに hook が知らせる(字数は目安)
+SHORT_FIELDS = ("次にやること", "最後の動き", "メモ")
+LONG_CHARS = 120
 # 「会議の準備」のカードの「日時」。日付がなくても、「毎週木曜」のように曜日があれば、次の開催日を計算する
 WEEKLY_RE = re.compile(r"毎週\s*([月火水木金土日])")
 # ファイルの先頭(最初の節より前)に書く「課題のリンク: URL の頭」。この後ろに課題キーをつなげて、リンクにする
@@ -61,6 +62,11 @@ DATE_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
 ITEM_RE = re.compile(r"^\[([ xX])\]\s+(.+)$")
 ITEM_DUE_RE = re.compile(r"\s*[((]期限[::]\s*(\d{4}-\d{1,2}-\d{1,2})\s*[))]")
 URL_RE = re.compile(r"https?://[^\s<>\"'）)」]+")
+# 項目の文の頭: 「3. [545] 待ち: 文」。番号、課題の番号、「待ち:」(相手の番)は、どれも省ける
+ITEM_HEAD_RE = re.compile(r"^(?:(\d+)[.．]\s*)?(?:\[([^\]]+)\]\s*)?(待ち\s*[::]\s*)?(.*)$", re.S)
+# 「課題の期限日」の行の終わりの、確かめた日時の注記
+CHECKED_RE = re.compile(r"[((]([^()()]*)[))]\s*$")
+SHORT_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})/(\d{1,2})(?!\d)")
 WEEKDAYS = "月火水木金土日"
 
 
@@ -137,9 +143,15 @@ def parse(path):
             if item:
                 text = item.group(2).strip()
                 due = ITEM_DUE_RE.search(text)
+                if due:
+                    text = ITEM_DUE_RE.sub("", text).strip()
+                head = ITEM_HEAD_RE.match(text)
                 card["items"].append({
                     "done": item.group(1) != " ",
-                    "text": ITEM_DUE_RE.sub("", text).strip() if due else text,
+                    "num": head.group(1),
+                    "tag": head.group(2),
+                    "wait": bool(head.group(3)),
+                    "text": head.group(4).strip(),
                     "due": find_date(due.group(1)) if due else None,
                 })
                 continue
@@ -180,6 +192,68 @@ def issue_links(card):
     return out
 
 
+def issue_url(card, key):
+    if URL_RE.fullmatch(key):
+        return key
+    if card.get("issue_base"):
+        return card["issue_base"] + key
+    return None
+
+
+def find_issue(card, tag):
+    """項目や「課題の期限日」に書かれた番号(545 など)から、カードの課題キーを探す。"""
+    for key in issue_keys(card):
+        if key == tag or key.endswith("-" + tag) or key.rstrip("/").endswith("/" + tag):
+            return key
+    return None
+
+
+def near_date(month, day, today):
+    """年のない日付(12/16)を、今日にいちばん近い年の日付にする。"""
+    best = None
+    for year in (today.year - 1, today.year, today.year + 1):
+        try:
+            d = datetime.date(year, month, day)
+        except ValueError:
+            continue
+        if best is None or abs((d - today).days) < abs((best - today).days):
+            best = d
+    return best
+
+
+def issue_dues(card, today):
+    """「課題の期限日」の行を、課題ごとに分ける。書き方は「545 12/16 担当、680 2026-12-18 担当(確かめた日時)」。"""
+    raw = (card["fields"].get("課題の期限日") or "").strip()
+    if not raw:
+        return [], ""
+    checked = ""
+    m = CHECKED_RE.search(raw)
+    if m:
+        checked, raw = m.group(1).strip(), raw[:m.start()].strip()
+    out = []
+    for part in re.split(r"[、,,]", raw):
+        part = part.strip()
+        if not part:
+            continue
+        tag, _, rest = part.partition(" ")
+        rest = rest.strip()
+        day = find_date(rest)
+        if day is not None:
+            rest = DATE_RE.sub("", rest, count=1).strip()
+        else:
+            m = SHORT_DATE_RE.search(rest)
+            if m:
+                day = near_date(int(m.group(1)), int(m.group(2)), today)
+                rest = (rest[:m.start()] + rest[m.end():]).strip()
+        out.append({"tag": tag, "key": find_issue(card, tag), "day": day, "rest": rest,
+                    "done": "完了" in rest})
+    return out, checked
+
+
+def open_items(card):
+    return [i for i in card["items"] if not i["done"]]
+
+
 def collect():
     """全プロジェクトのカードを集める。"""
     projects = []
@@ -192,9 +266,12 @@ def collect():
         for c in cards:
             c["project"] = name
             c["root"] = root
-            # カードの期限は、「期限」の行と、済んでいない項目の期限のうち、いちばん近い日
+            rest = open_items(c)
+            own = [i for i in rest if not i["wait"]]
+            # カードの期限は、利用者が次に動く日。「期限」の行と、済んでいない自分の項目の期限のうち、いちばん近い日。
+            # 待ちの項目の期限(催促する日)は、自分の項目が残っていないときだけ数える
             dues = [find_date(c["fields"].get("期限"))]
-            dues += [i["due"] for i in c["items"] if not i["done"]]
+            dues += [i["due"] for i in (own or rest)]
             dues = [d for d in dues if d is not None]
             c["due"] = min(dues) if dues else None
             if c["column"] == "meet":
@@ -259,37 +336,6 @@ def doc_link(card, doc):
         esc(url), esc(os.path.basename(full)))
 
 
-def render_meeting(card, today):
-    """会議のカード。件名、日時、資料のリンクは、開かなくても見える。残りは、カードを押すと開く。"""
-    f = card["fields"]
-    no = '<span class="no">%d 番</span>' % card["no"] if card["no"] is not None else ""
-    tag = '<span class="tag">常設</span>' if is_regular(card) else ""
-    head = [meeting_label(card, today)]
-    head.extend(doc_link(card, d) for d in card["docs"])
-    if not card["docs"]:
-        head.append("資料は、まだありません")
-    rows = []
-    who = " / ".join(linkify(f[k]) for k in ("相手", "場所") if f.get(k))
-    if who:
-        rows.append(who)
-    if f.get("次にやること"):
-        rows.append("次にやること: " + linkify(f["次にやること"]))
-    if f.get("メモ"):
-        rows.append(linkify(f["メモ"]))
-    rows.extend(render_item(i, today) for i in card["items"])
-    rows.extend(linkify(n) for n in card["notes"])
-    top = '<span class="proj">%s</span>%s%s<b>%s</b>%s' % (
-        esc(card["project"]), no, tag, linkify(card["title"]),
-        "".join('<span class="meta">%s</span>' % r for r in head))
-    attrs = 'class="card" data-project="%s"' % esc(card["project"])
-    if not rows:
-        return "<div %s>%s</div>" % (attrs, top)
-    key = "%s#%s" % (card["project"], card["no"] if card["no"] is not None else card["title"])
-    more = "".join('<div class="meta">%s</div>' % r for r in rows)
-    return '<details %s data-key="%s"><summary>%s</summary><div class="more">%s</div></details>' % (
-        attrs, esc(key), top, more)
-
-
 def is_late(card, today):
     return card["due"] is not None and card["due"] < today
 
@@ -338,19 +384,93 @@ def due_label(card, today):
 
 
 def progress_label(card):
-    items = card["items"]
-    if not items:
+    """項目の残り。「やること 5 件 ・ 待ち 3 件」。"""
+    if not card["items"]:
         return ""
-    return "%d つのうち %d つ済み" % (len(items), sum(1 for i in items if i["done"]))
+    rest = open_items(card)
+    if not rest:
+        return "項目はすべて済み"
+    wait = sum(1 for i in rest if i["wait"])
+    parts = []
+    if len(rest) - wait:
+        parts.append("やること %d 件" % (len(rest) - wait))
+    if wait:
+        parts.append("待ち %d 件" % wait)
+    return " ・ ".join(parts)
 
 
-def render_item(item, today):
-    text = ("☑ " if item["done"] else "☐ ") + linkify(item["text"])
+def rich(text):
+    """文を HTML にする。URL はリンクに、`…` は等幅にする。"""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", linkify(text))
+
+
+def short_key(key):
+    """課題キーを、どの課題管理のプロジェクトのものかが分かる短い形にする。ALL_PROJ_SYS-2535 は ALL-2535。短いキーは、そのまま。"""
+    key = key.rstrip("/").rsplit("/", 1)[-1]
+    m = re.match(r"^(.+)-(\d+)$", key)
+    if not m or len(key) <= 12:
+        return key
+    return "%s-%s" % (re.split(r"[_-]", m.group(1))[0], m.group(2))
+
+
+def issue_label(card, tag):
+    key = find_issue(card, tag)
+    return short_key(key) if key else tag
+
+
+def issue_chip(card, tag):
+    key = find_issue(card, tag)
+    url = issue_url(card, key) if key else None
+    if url:
+        return '<a class="chip" href="%s" target="_blank" rel="noopener" title="%s">%s</a>' % (
+            esc(url), esc(key), esc(short_key(key)))
+    return '<span class="chip">%s</span>' % esc(short_key(key) if key else tag)
+
+
+def render_item(card, item, today):
+    text = "☑ " if item["done"] else "☐ "
+    if item["num"]:
+        text += '<span class="num">%s.</span> ' % esc(item["num"])
+    if item["tag"]:
+        text += issue_chip(card, item["tag"]) + " "
+    if item["wait"]:
+        text += '<span class="waiting">待ち</span> '
+    text += rich(item["text"])
     due = item["due"]
     if due is not None and not item["done"]:
         late = " late" if due <= today else ""
-        text += ' <span class="due%s">期限 %d/%d(%s)</span>' % (late, due.month, due.day, WEEKDAYS[due.weekday()])
-    return '<span class="item%s">%s</span>' % (" done" if item["done"] else "", text)
+        text += ' <span class="due%s">%d/%d(%s)まで</span>' % (late, due.month, due.day, WEEKDAYS[due.weekday()])
+    cls = " done" if item["done"] else " wait" if item["wait"] else ""
+    return '<span class="item%s">%s</span>' % (cls, text)
+
+
+def render_issue_dues(card, today):
+    """課題ごとの期限日を、札にして並べる。今日まで・過ぎたものは赤くする。「課題の期限日」の行がなければ、課題キーだけを並べる。"""
+    dues, checked = issue_dues(card, today)
+    if not dues:
+        keys = issue_links(card)
+        return '<div class="idues">%s</div>' % " ".join(keys) if keys else ""
+    chips = []
+    for d in dues:
+        late = d["day"] is not None and d["day"] <= today and not d["done"]
+        body = issue_chip(card, d["tag"])
+        if d["day"] is not None:
+            body += " %d/%d(%s)" % (d["day"].month, d["day"].day, WEEKDAYS[d["day"].weekday()])
+        if d["rest"]:
+            body += " " + esc(d["rest"])
+        chips.append('<span class="idue%s%s">%s</span>' % (" late" if late else "", " done" if d["done"] else "", body))
+    note = '<span class="checked">%s</span>' % esc(checked) if checked else ""
+    return '<div class="idues">%s%s</div>' % ("".join(chips), note)
+
+
+def issue_alert(card, today):
+    """一覧に出す知らせ。期限日が今日まで・過ぎた課題を、赤で出す。"""
+    dues, _ = issue_dues(card, today)
+    late = [d for d in dues if d["day"] is not None and d["day"] <= today and not d["done"]]
+    if not late:
+        return ""
+    return '<span class="due late">課題の期限日: %s</span>' % "、".join(
+        "%s は %d/%d" % (esc(issue_label(card, d["tag"])), d["day"].month, d["day"].day) for d in late)
 
 
 def moved_label(card, today):
@@ -362,51 +482,89 @@ def moved_label(card, today):
     if moved is not None:
         days = (today - moved).days
         ago = "(今日)" if days == 0 else "(%d 日前)" % days if days > 0 else ""
-    return "最後の動き: %s %s" % (linkify(raw), ago)
+    return "%s %s" % (rich(raw), ago)
 
 
-def render_card(card, today):
-    if card["column"] == "meet":
-        return render_meeting(card, today)
+def card_key(card):
+    return "%s#%s" % (card["project"], card["no"] if card["no"] is not None else card["title"])
+
+
+def card_no(card):
+    return '<span class="no">%d 番</span>' % card["no"] if card["no"] is not None else ""
+
+
+def render_row(card, today):
+    """左の一覧の 1 行。件名、期限、残りの項目の数、次にやること。押すと、右に詳細が出る。"""
     f = card["fields"]
-    late = " is-late" if is_late(card, today) else ""
-    # 閉じていても見えるのは、件名と、だれの番か・期限だけ。残りは、カードを押すと開く
-    head = []
-    if is_now(card, today):
-        head.append('<span class="origin">%s</span>' % esc(ORIGIN_LABEL[card["column"]]))
+    lines = []
+    if card["column"] == "meet":
+        lines.append(meeting_label(card, today))
+    else:
+        meta = []
+        if is_now(card, today):
+            meta.append('<span class="origin">%s</span>' % esc(ORIGIN_LABEL[card["column"]]))
+        meta.append(due_label(card, today))
+        progress = progress_label(card)
+        if progress:
+            meta.append(esc(progress))
+        lines.append(" ・ ".join(meta))
+    alert = issue_alert(card, today)
+    if alert:
+        lines.append(alert)
+    if f.get("次にやること"):
+        lines.append('<span class="rnext">%s</span>' % esc(f["次にやること"]))
+    # 資料は、詳細を出さなくても押せるように、一覧にも出す
+    lines.extend(doc_link(card, d) for d in card["docs"])
+    tag = '<span class="tag">常設</span>' if card["column"] == "meet" and is_regular(card) else ""
+    return ('<div class="row%s" role="button" tabindex="0" data-key="%s" data-project="%s">'
+            '<span class="rhead"><span class="proj">%s</span>%s%s</span><b>%s</b>%s</div>') % (
+                " is-late" if is_late(card, today) else "", esc(card_key(card)), esc(card["project"]),
+                esc(card["project"]), card_no(card), tag, esc(card["title"]),
+                "".join('<span class="rline">%s</span>' % l for l in lines))
+
+
+def block(label, body, cls=""):
+    if not body:
+        return ""
+    return '<section class="blk%s"><h3>%s</h3>%s</section>' % (" " + cls if cls else "", esc(label), body)
+
+
+def render_pane(card, today):
+    """右の詳細。上から、次にやること、済んでいない項目、課題、背景(相手、最後の動き、場所、メモ)、済んだ項目。"""
+    f = card["fields"]
+    meet = card["column"] == "meet"
+    meta = [meeting_label(card, today) if meet else due_label(card, today)]
+    if not meet:
+        meta.append(esc(ORIGIN_LABEL[card["column"]] if is_now(card, today) else SECTION_NAMES[card["column"]]))
     progress = progress_label(card)
     if progress:
-        head.append(esc(progress))
-    due = due_label(card, today)
-    if due:
-        head.append(due)
-    head.extend(issue_links(card))
-    rows = []
-    who = " / ".join(linkify(f[k]) for k in ("相手", "場所") if f.get(k))
-    if who:
-        rows.append(who)
-    moved = moved_label(card, today)
-    if moved:
-        rows.append(moved)
+        meta.append(esc(progress))
+    head = '<header><span class="proj">%s</span>%s%s<h2>%s</h2><p class="pmeta">%s</p></header>' % (
+        esc(card["project"]), card_no(card),
+        '<span class="tag">常設</span>' if meet and is_regular(card) else "",
+        linkify(card["title"]), " ・ ".join(meta))
+    parts = [head]
+    if card["docs"]:
+        parts.append('<div class="docs">%s</div>' % "".join(doc_link(card, d) for d in card["docs"]))
     if f.get("次にやること"):
-        rows.append("次にやること: " + linkify(f["次にやること"]))
-    if f.get("メモ"):
-        rows.append(linkify(f["メモ"]))
-    rows.extend(render_item(i, today) for i in card["items"])
-    rows.extend(linkify(n) for n in card["notes"])
-    no = '<span class="no">%d 番</span>' % card["no"] if card["no"] is not None else ""
-    top = '<span class="proj">%s</span>%s<b>%s</b>' % (esc(card["project"]), no, linkify(card["title"]))
-    if head:
-        top += '<span class="meta">%s</span>' % " ・ ".join(head)
-    # 資料は、カードを開かなくても押せるように、期限の下に 1 つ 1 行で出す
-    top += "".join('<span class="meta">%s</span>' % doc_link(card, d) for d in card["docs"])
-    attrs = 'class="card%s" data-project="%s"' % (late, esc(card["project"]))
-    if not rows:
-        return "<div %s>%s</div>" % (attrs, top)
-    key = "%s#%s" % (card["project"], card["no"] if card["no"] is not None else card["title"])
-    more = "".join('<div class="meta">%s</div>' % r for r in rows)
-    return '<details %s data-key="%s"><summary>%s</summary><div class="more">%s</div></details>' % (
-        attrs, esc(key), top, more)
+        parts.append(block("次にやること", '<p class="next">%s</p>' % rich(f["次にやること"])))
+    rest = open_items(card)
+    if rest:
+        parts.append(block("項目", '<div class="items">%s</div>' % "".join(render_item(card, i, today) for i in rest)))
+    parts.append(block("課題", render_issue_dues(card, today)))
+    rows = []
+    for name in ("相手", "最後の動き", "場所", "メモ"):
+        if f.get(name):
+            value = moved_label(card, today) if name == "最後の動き" else rich(f[name])
+            rows.append("<dt>%s</dt><dd>%s</dd>" % (name, value))
+    rows.extend("<dt></dt><dd>%s</dd>" % rich(n) for n in card["notes"])
+    if rows:
+        parts.append(block("背景", "<dl>%s</dl>" % "".join(rows), "quiet"))
+    done = [i for i in card["items"] if i["done"]]
+    if done:
+        parts.append('<details class="done"><summary>済んだ項目 %d 件</summary><div class="items">%s</div></details>' % (
+            len(done), "".join(render_item(card, i, today) for i in done)))
+    return '<article class="pane" data-key="%s">%s</article>' % (esc(card_key(card)), "".join(p for p in parts if p))
 
 
 def sort_key(card):
@@ -416,122 +574,182 @@ def sort_key(card):
 
 
 CSS = """
-:root{--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--sub:#57606a;--line:#d0d7de;--now:#c0392b;--wait:#b8641a;--do:#0969da;--ask:#8250df;--later:#57606a;--meet:#1a7f37;--late:#c0392b;--latebg:#fdecea}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--sub:#9da7b3;--line:#30363d;--now:#e0675a;--wait:#e09a4f;--do:#4493f8;--ask:#a371f7;--later:#9da7b3;--meet:#3fb950;--late:#e0675a;--latebg:#3a1d1a}}
+:root{--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--sub:#57606a;--line:#d0d7de;--sel:#ddf4ff;--now:#c0392b;--wait:#b8641a;--do:#0969da;--ask:#8250df;--later:#57606a;--meet:#1a7f37;--late:#c0392b;--latebg:#fdecea}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--sub:#9da7b3;--line:#30363d;--sel:#10294a;--now:#e0675a;--wait:#e09a4f;--do:#4493f8;--ask:#a371f7;--later:#9da7b3;--meet:#3fb950;--late:#e0675a;--latebg:#3a1d1a}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;font-size:14px;line-height:1.6}
-main{max-width:1280px;margin:0 auto;padding:20px 16px 48px}
+main{max-width:1440px;margin:0 auto;padding:16px 16px 48px}
 h1{font-size:1.3em;margin:0}
-.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 4px}
-.sub{color:var(--sub);font-size:.9em;margin:0 0 12px}
-.filters{margin:0 0 16px}
-.filters .row{display:flex;gap:6px;align-items:flex-start;margin:0 0 6px}
-.filters .tab{font:inherit;font-size:.9em;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:3px 12px;cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}
+a{color:var(--do)}
+.sub{color:var(--sub);font-size:.85em;margin:2px 0 10px}
+.empty{color:var(--sub);font-size:.9em}
+/* プロジェクトのタブ */
+.filters{margin:0 0 14px}
+.filters .row-tabs{display:flex;gap:6px;align-items:flex-start;margin:0 0 6px}
+.filters .tab{flex:none;font:inherit;font-size:.9em;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:3px 12px;cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}
 .filters .tab.on{background:var(--do);border-color:var(--do);color:#fff}
 .filters .tab[draggable=true]{cursor:grab}
 .filters .tab.moving{opacity:.4}
-.filters .tab{flex:none}
 .tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-width:24px;min-height:30px}
 #tabs-shown{flex:1}
 .tabs.hidden{flex:1;border:1px dashed var(--line);border-radius:8px;padding:2px 10px}
-#toggle-all{flex:none;font:inherit;font-size:.85em;color:var(--sub);background:transparent;border:1px solid var(--line);border-radius:6px;padding:3px 10px;cursor:pointer;white-space:nowrap}
-#toggle-all:hover{color:var(--fg);border-color:var(--sub)}
 .tabs.hidden .name{color:var(--sub);font-size:.85em}
 .tabs.hidden .tab:not(.on){opacity:.6}
 .filters.dragging .tabs.hidden{border-color:var(--do);background:var(--card)}
-.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;align-items:start}
-.top{margin:0 0 20px}
-.top .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:0 14px;align-items:start}
-.col h2{font-size:1em;margin:0;padding-bottom:2px}
-.col .desc{color:var(--sub);font-size:.82em;margin:0 0 8px;padding-bottom:6px;border-bottom:3px solid var(--c)}
-.origin{font-weight:700;color:var(--late)}
-.col h2 span{color:var(--sub);font-weight:400;font-size:.9em}
-.card{display:block;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--c);border-radius:6px;padding:7px 10px;margin-bottom:8px;overflow-wrap:anywhere}
-.card summary{cursor:pointer;list-style:none}
-.card summary::-webkit-details-marker{display:none}
-.card summary b::after{content:" ▸";color:var(--sub);font-weight:400}
-.card[open] summary b::after{content:" ▾"}
-.card .more{margin-top:6px;padding-top:6px;border-top:1px dashed var(--line)}
-.card .more .meta+.meta{margin-top:2px}
-.card.is-late{border-color:var(--late);border-left-color:var(--late);background:var(--latebg)}
-.card b{display:block}
-.proj{display:inline-block;font-size:.78em;color:var(--sub);border:1px solid var(--line);border-radius:4px;padding:0 6px;margin-bottom:4px}
-.no{display:inline-block;font-size:.78em;font-weight:700;color:var(--c);border:1px solid var(--c);border-radius:4px;padding:0 6px;margin:0 0 4px 6px}
-.card.is-late .no{color:var(--late);border-color:var(--late)}
-.meta{display:block;color:var(--sub);font-size:.88em}
+/* 左に一覧、右に詳細 */
+.app{display:grid;grid-template-columns:minmax(300px,400px) minmax(0,1fr);gap:20px;align-items:start}
+.group{margin:0 0 18px}
+.group h2{font-size:.95em;margin:0 0 6px;padding-bottom:4px;border-bottom:3px solid var(--c)}
+.group h2 span{color:var(--sub);font-weight:400;font-size:.9em}
+.row{display:block;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--c);border-radius:6px;padding:6px 10px;margin-bottom:6px;cursor:pointer;overflow-wrap:anywhere}
+.row:hover{border-color:var(--c)}
+.row.on{background:var(--sel);border-color:var(--c);box-shadow:0 0 0 1px var(--c)}
+.row.is-late{border-left-color:var(--late)}
+.row b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.rhead{display:block;line-height:1.3}
+.rline{display:block;color:var(--sub);font-size:.86em}
+.rnext{display:block;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rnext::before{content:"→ ";color:var(--sub)}
+body.one .row .proj{display:none}
+body.one .row .no{margin-left:0}
+.proj{display:inline-block;font-size:.76em;color:var(--sub);border:1px solid var(--line);border-radius:4px;padding:0 6px}
+.no{display:inline-block;font-size:.76em;font-weight:700;color:var(--c);border:1px solid var(--c);border-radius:4px;padding:0 6px;margin-left:6px}
+.tag{display:inline-block;font-size:.76em;color:var(--sub);border:1px solid var(--line);border-radius:999px;padding:0 8px;margin-left:6px}
 .due{font-weight:700;color:var(--c)}
-.due.late{color:var(--late)}
-.issue{white-space:nowrap}
-.tag{display:inline-block;font-size:.78em;color:var(--sub);border:1px solid var(--line);border-radius:999px;padding:0 8px;margin:0 0 4px 6px}
+.due.late,.origin{font-weight:700;color:var(--late)}
 .doc{font-weight:700;color:var(--fg)}
 .doc.nodoc{font-weight:400;color:var(--sub)}
-.item{display:block;padding-left:1.4em;text-indent:-1.4em}
+.issue{white-space:nowrap}
+/* 詳細 */
+.detail{position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:18px 24px 24px;min-height:200px}
+.pane{max-width:64em;font-size:15px;overflow-wrap:anywhere}
+.pane header{margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.pane .no{color:var(--do);border-color:var(--do)}
+.pane h2{font-size:1.25em;line-height:1.4;margin:6px 0 2px}
+.pmeta{margin:0;color:var(--sub);font-size:.9em}
+.pmeta .due{color:var(--do)}
+.pmeta .due.late{color:var(--late)}
+.docs{margin:0 0 14px}
+.docs .doc{display:block}
+.blk{margin:0 0 18px}
+.blk h3{font-size:.8em;font-weight:400;color:var(--sub);margin:0 0 4px;letter-spacing:.04em}
+.next{margin:0;font-size:1.08em;font-weight:700;line-height:1.6}
+.item{display:block;padding:3px 0 3px 1.5em;text-indent:-1.5em}
+.item.wait{color:var(--sub)}
 .item.done{text-decoration:line-through;opacity:.6}
-.empty{color:var(--sub);font-size:.9em}
-a{color:var(--do)}
+.item .num{color:var(--sub)}
+.item .due{font-weight:400;white-space:nowrap;color:var(--sub);font-size:.9em}
+.item .due.late{font-weight:700;color:var(--late)}
+.waiting{display:inline-block;text-indent:0;font-size:.8em;color:var(--wait);border:1px solid var(--wait);border-radius:4px;padding:0 5px}
+.chip{display:inline-block;text-indent:0;font-size:.8em;border:1px solid var(--line);border-radius:4px;padding:0 5px;white-space:nowrap;text-decoration:none}
+.idue{display:inline-block;border:1px solid var(--line);border-radius:6px;padding:1px 8px;margin:0 8px 6px 0;font-size:.92em}
+.idue.late{border-color:var(--late);color:var(--late);font-weight:700}
+.idue.done{opacity:.6}
+.idue .chip{border:0;padding:0;font-weight:700;font-size:1em}
+.checked{display:block;font-size:.8em;color:var(--sub)}
+.quiet{font-size:.9em;color:var(--sub)}
+.quiet dl{display:grid;grid-template-columns:6em minmax(0,1fr);gap:4px 10px;margin:0}
+.quiet dt{white-space:nowrap}
+.quiet dd{margin:0}
+.done{font-size:.9em;color:var(--sub)}
+.done summary{cursor:pointer}
+code{font-family:ui-monospace,Menlo,monospace;font-size:.9em;background:var(--bg);border-radius:3px;padding:0 3px}
+#panes{display:none}
+/* 狭い画面では 1 列にし、詳細は、選んだ行のすぐ下に出す */
+@media (max-width:860px){
+  .app{display:block}
+  .detail{display:none}
+  .list .pane{background:var(--card);border:1px solid var(--do);border-radius:6px;padding:12px 14px;margin:0 0 10px}
+}
 """
 
 JS = """
 (function(){
-  var KEY='board-project';
-  var buttons=document.querySelectorAll('.filters .tab');
-  // タブの並び順と、非表示にしたプロジェクトは、ブラウザが覚える
-  var ORDER='board-order',HIDDEN='board-hidden';
+  var K={project:'board-project',order:'board-order',hidden:'board-hidden',sel:'board-selected'};
+  function get(k){try{return localStorage.getItem(k)||''}catch(e){return ''}}
+  function set(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+  function list(k){try{var v=JSON.parse(get(k)||'[]');return Array.isArray(v)?v:[]}catch(e){return []}}
   var bar=document.querySelector('.filters');
   var shown=document.getElementById('tabs-shown'),hid=document.getElementById('tabs-hidden');
-  var cur='';
-  function list(k){try{var v=JSON.parse(localStorage.getItem(k)||'[]');return Array.isArray(v)?v:[]}catch(e){return []}}
+  var tabs=document.querySelectorAll('.filters .tab');
+  var rows=[].slice.call(document.querySelectorAll('.row'));
+  var detail=document.getElementById('detail'),store=document.getElementById('panes'),hint=document.getElementById('hint');
+  var panes={};document.querySelectorAll('.pane').forEach(function(p){panes[p.dataset.key]=p});
+  var narrow=window.matchMedia('(max-width:860px)');
+  var cur='',sel='',drag=null;
   function names(box){var a=[];if(box)box.querySelectorAll('.tab').forEach(function(b){a.push(b.dataset.project)});return a}
-  function store(){
-    try{
-      localStorage.setItem(ORDER,JSON.stringify(names(shown).concat(names(hid))));
-      localStorage.setItem(HIDDEN,JSON.stringify(names(hid)));
-    }catch(e){}
-  }
+  function visible(r){return r.style.display!=='none'}
+  function rowOf(key){for(var i=0;i<rows.length;i++)if(rows[i].dataset.key===key)return rows[i];return null}
+  // タブの並び順と、非表示にしたプロジェクトは、ブラウザが覚える
   if(shown&&hid){
-    var tabs={},order=list(ORDER),gone=list(HIDDEN);
-    shown.querySelectorAll('.tab').forEach(function(b){tabs[b.dataset.project]=b});
-    // 覚えていた順に並べる。順番を覚えていないもの(新しいプロジェクト)は、表示している側の末尾に置く
-    var seq=order.filter(function(n){return tabs[n]});
-    Object.keys(tabs).forEach(function(n){if(seq.indexOf(n)<0)seq.push(n)});
-    seq.forEach(function(n){(gone.indexOf(n)>=0?hid:shown).appendChild(tabs[n])});
+    var byName={},order=list(K.order),gone=list(K.hidden);
+    shown.querySelectorAll('.tab').forEach(function(b){byName[b.dataset.project]=b});
+    var seq=order.filter(function(n){return byName[n]});
+    Object.keys(byName).forEach(function(n){if(seq.indexOf(n)<0)seq.push(n)});
+    seq.forEach(function(n){(gone.indexOf(n)>=0?hid:shown).appendChild(byName[n])});
   }
-  function load(){try{return localStorage.getItem(KEY)||''}catch(e){return ''}}
-  function save(v){try{localStorage.setItem(KEY,v)}catch(e){}}
+  // 選んだカードの詳細を出す。広い画面では右の欄に、狭い画面では行のすぐ下に出す
+  function show(key){
+    document.querySelectorAll('.pane.on').forEach(function(p){p.classList.remove('on');store.appendChild(p)});
+    var row=rowOf(key),p=panes[key];
+    rows.forEach(function(r){r.classList.toggle('on',r===row)});
+    sel=row&&p?key:'';
+    if(hint)hint.style.display=sel?'none':'';
+    if(!sel)return;
+    p.classList.add('on');
+    if(narrow.matches)row.parentNode.insertBefore(p,row.nextSibling);else detail.appendChild(p);
+  }
+  function pickRow(key){show(key);set(K.sel,key);if(!narrow.matches)detail.scrollTop=0}
+  // プロジェクトで絞る。「すべて」には、非表示のプロジェクトを出さない
   function apply(name){
     cur=name;
     var gone={};names(hid).forEach(function(n){gone[n]=1});
-    buttons.forEach(function(b){b.classList.toggle('on',b.dataset.project===name)});
-    // 「すべて」には、非表示のプロジェクトを出さない。非表示のタブを選べば、そのプロジェクトだけ出る
+    tabs.forEach(function(b){b.classList.toggle('on',b.dataset.project===name)});
+    document.body.classList.toggle('one',!!name);
     var total=0;
-    document.querySelectorAll('.card').forEach(function(c){
-      if(!gone[c.dataset.project])total++;
-      c.style.display=(name?c.dataset.project===name:!gone[c.dataset.project])?'':'none';
+    rows.forEach(function(r){
+      var p=r.dataset.project;
+      if(!gone[p])total++;
+      r.style.display=(name?p===name:!gone[p])?'':'none';
     });
-    if(shown){
-      var np=document.getElementById('n-projects'),nc=document.getElementById('n-cards');
-      if(np)np.textContent=names(shown).length;
-      if(nc)nc.textContent=total;
-    }
-    document.querySelectorAll('.col').forEach(function(col){
-      var n=0;col.querySelectorAll('.card').forEach(function(c){if(c.style.display!=='none')n++});
-      col.querySelector('h2 span').textContent=n+' 件';
-      var e=col.querySelector('.empty');if(e)e.style.display=n?'none':'';
-      if(col.classList.contains('opt'))col.style.display=n?'':'none';
+    var np=document.getElementById('n-projects'),nc=document.getElementById('n-cards');
+    if(np&&shown)np.textContent=names(shown).length;
+    if(nc)nc.textContent=total;
+    document.querySelectorAll('.group').forEach(function(g){
+      var n=0;g.querySelectorAll('.row').forEach(function(r){if(visible(r))n++});
+      g.querySelector('h2 span').textContent=n+' 件';
+      g.style.display=n?'':'none';
     });
+    var keep=rowOf(sel||get(K.sel)),first=null;
+    rows.forEach(function(r){if(!first&&visible(r))first=r});
+    show(keep&&visible(keep)?keep.dataset.key:(first?first.dataset.key:''));
   }
-  function pick(name){
-    save(name);
+  function pickTab(name){
+    set(K.project,name);
     try{history.replaceState(null,'',name?'#'+encodeURIComponent(name):location.pathname)}catch(e){}
     apply(name);
-    label();
   }
-  buttons.forEach(function(b){
-    b.addEventListener('click',function(){pick(b.dataset.project)});
-    b.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();pick(b.dataset.project)}});
+  tabs.forEach(function(b){
+    b.addEventListener('click',function(){pickTab(b.dataset.project)});
+    b.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();pickTab(b.dataset.project)}});
   });
+  rows.forEach(function(r){
+    r.addEventListener('click',function(e){if(e.target.closest('a'))return;pickRow(r.dataset.key)});
+    r.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();pickRow(r.dataset.key)}});
+  });
+  // 上下の矢印キーで、前後のカードに移る
+  document.addEventListener('keydown',function(e){
+    if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;
+    if(e.metaKey||e.ctrlKey||e.altKey)return;
+    var v=rows.filter(visible),i=v.indexOf(rowOf(sel));
+    var next=v[i+(e.key==='ArrowDown'?1:-1)];
+    if(!next)return;
+    e.preventDefault();
+    pickRow(next.dataset.key);
+    next.scrollIntoView({block:'nearest'});
+  });
+  narrow.addEventListener('change',function(){show(sel)});
   // タブをドラッグして並べ替える。「非表示」の枠に落とすと隠れ、枠から出すと戻る
-  var drag=null;
   function before(box,x,y){
     var els=box.querySelectorAll('.tab');
     for(var i=0;i<els.length;i++){
@@ -551,7 +769,7 @@ JS = """
       });
       box.addEventListener('drop',function(e){e.preventDefault()});
     });
-    buttons.forEach(function(b){
+    tabs.forEach(function(b){
       if(!b.draggable)return;
       b.addEventListener('dragstart',function(e){
         drag=b;b.classList.add('moving');bar.classList.add('dragging');
@@ -559,42 +777,18 @@ JS = """
       });
       b.addEventListener('dragend',function(){
         drag=null;b.classList.remove('moving');bar.classList.remove('dragging');
-        store();apply(cur);label();
+        set(K.order,JSON.stringify(names(shown).concat(names(hid))));
+        set(K.hidden,JSON.stringify(names(hid)));
+        apply(cur);
       });
     });
   }
   var want='';
   try{want=decodeURIComponent(location.hash.slice(1))}catch(e){}
-  if(!want)want=load();
-  var known=false;buttons.forEach(function(b){if(b.dataset.project===want)known=true});
+  if(!want)want=get(K.project);
+  var known=false;tabs.forEach(function(b){if(b.dataset.project===want)known=true});
   apply(known?want:'');
-  // 開いたカードを覚えておき、読み直しても開いたままにする
-  var OPEN='board-open';
-  var cards=document.querySelectorAll('details.card');
-  function opened(){try{return JSON.parse(localStorage.getItem(OPEN)||'[]')}catch(e){return []}}
-  function remember(){
-    var keys=[];cards.forEach(function(d){if(d.open)keys.push(d.dataset.key)});
-    try{localStorage.setItem(OPEN,JSON.stringify(keys))}catch(e){}
-  }
-  // ボタンは 1 つ。見えているカードに閉じたものがあれば「開く」、すべて開いていれば「閉じる」になる
-  var all=document.getElementById('toggle-all');
-  function anyClosed(){
-    var n=false;cards.forEach(function(d){if(d.style.display!=='none'&&!d.open)n=true});return n;
-  }
-  function label(){if(all)all.textContent=anyClosed()?'詳細を開く':'詳細を閉じる'}
-  var was=opened();
-  cards.forEach(function(d){
-    if(was.indexOf(d.dataset.key)>=0)d.open=true;
-    d.addEventListener('toggle',function(){remember();label()});
-  });
-  if(all)all.addEventListener('click',function(){
-    var on=anyClosed();
-    cards.forEach(function(d){if(d.style.display!=='none')d.open=on});
-    label();
-  });
-  label();
-  // 開いたままで読み直す。絞り込みは、アドレスの # と保存した値の両方から戻す
-  // ドラッグの途中では読み直さない
+  // 開いたままで読み直す。絞り込みと、選んだカードは、保存した値から戻す。ドラッグの途中では読み直さない
   function reload(){if(drag){setTimeout(reload,5000)}else{location.reload()}}
   setTimeout(reload,RELOAD_MS);
 })();
@@ -604,54 +798,38 @@ JS = """
 def render(projects, now):
     today = now.date()
     cards = [c for p in projects for c in p["cards"]]
+    many = len(projects) > 1
     parts = [
         '<!doctype html>\n<html lang="ja"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         "<title>タスクボード</title><style>%s</style></head><body><main>" % CSS,
-        # 「詳細を開く」は、すべてのカードに効く。プロジェクトを選ぶタブとは離して、見出しの行の右端に置く
-        '<div class="head"><h1>タスクボード</h1>%s</div>' % (
-            '<button id="toggle-all">詳細を開く</button>' if cards else ""),
+        "<h1>タスクボード</h1>",
         '<p class="sub">%s 時点 ・ <span id="n-projects">%d</span> プロジェクト ・ <span id="n-cards">%d</span> 件。'
-        'カードを押すと、詳細が開きます。開いたままで、%d 秒ごとに読み直します。%s</p>' % (
+        '左の一覧から選ぶと、右に詳細が出ます(上下の矢印キーでも移れます)。開いたままで、%d 秒ごとに読み直します。%s</p>' % (
             now.strftime("%Y-%m-%d %H:%M"), len(projects), len(cards), RELOAD_SECONDS,
-            "タブは、ドラッグで並べ替えられます。「非表示」の枠に入れたプロジェクトは、「すべて」に出ません。"
-            if len(projects) > 1 else ""),
+            "タブは、ドラッグで並べ替えられます。「非表示」の枠に入れたプロジェクトは、「すべて」に出ません。" if many else ""),
     ]
-    buttons = []
-    if len(projects) > 1:
+    if many:
         # 並び順と非表示は、ブラウザが覚える。ここでは、一覧の順にすべてを表示の側に並べる
         tab = '<span class="tab" role="button" tabindex="0"%s data-project="%s">%s</span>'
-        buttons.append(tab % ("", "", "すべて"))
-        buttons.append('<span class="tabs" id="tabs-shown">%s</span>' % "".join(
-            tab % (' draggable="true"', esc(p["name"]), esc(p["name"])) for p in projects))
-    rows = []
-    if buttons:
-        rows.append('<div class="row">%s</div>' % "".join(buttons))
-    if len(projects) > 1:
-        # 「非表示」の枠は、タブの次の行に出す
-        rows.append('<div class="row"><span class="tabs hidden" id="tabs-hidden">'
-                    '<span class="name">非表示</span></span></div>')
-    if rows:
-        parts.append('<div class="filters">%s</div>' % "".join(rows))
+        parts.append('<div class="filters"><div class="row-tabs">%s<span class="tabs" id="tabs-shown">%s</span></div>'
+                     '<div class="row-tabs"><span class="tabs hidden" id="tabs-hidden"><span class="name">非表示</span></span></div></div>' % (
+                         tab % ("", "", "すべて"),
+                         "".join(tab % (' draggable="true"', esc(p["name"]), esc(p["name"])) for p in projects)))
     if not projects:
         parts.append('<p class="empty">タスクボード.md のあるプロジェクトが、まだありません。</p>')
-    opened = False
+    groups = []
     for key, title, desc in COLUMNS:
         col = sorted((c for c in cards if board_column(c, today) == key), key=sort_key)
-        if key == "meet" and not col:
-            continue  # 会議のカードがなければ、節ごと出さない
-        if key not in TOP_COLUMNS and not opened:
-            parts.append('<div class="cols">')
-            opened = True
-        body = "".join(render_card(c, today) for c in col)
-        if key != "meet":
-            body += '<p class="empty"%s>なし</p>' % (' style="display:none"' if col else "")
-        cls = (" top" if key in TOP_COLUMNS else "") + (" opt" if key == "meet" else "")
-        parts.append('<section class="col%s" style="--c:var(--%s)"><h2>%s <span>%d 件</span></h2>'
-                     '<p class="desc">%s</p><div class="cards">%s</div></section>' % (
-                         cls, key, title, len(col), desc, body))
+        if not col:
+            continue
+        groups.append('<section class="group" style="--c:var(--%s)"><h2 title="%s">%s <span>%d 件</span></h2>%s</section>' % (
+            key, esc(desc), title, len(col), "".join(render_row(c, today) for c in col)))
+    parts.append('<div class="app"><div class="list">%s</div>'
+                 '<div class="detail" id="detail"><p class="empty" id="hint">カードが、まだありません。</p></div></div>' % "".join(groups))
+    parts.append('<div id="panes">%s</div>' % "".join(render_pane(c, today) for c in cards))
     script = JS.replace("RELOAD_MS", str(RELOAD_SECONDS * 1000))
-    parts.append("</div></main><script>%s</script></body></html>\n" % script)
+    parts.append("</main><script>%s</script></body></html>\n" % script)
     return "\n".join(parts)
 
 
@@ -696,13 +874,33 @@ def is_stale():
     return False
 
 
+def long_fields(project):
+    """1〜2 文で書く行が長いカードを、「54 番の「最後の動き」(150 字)」の形で返す。"""
+    out = []
+    for c in project["cards"]:
+        for name in SHORT_FIELDS:
+            n = len(c["fields"].get(name) or "")
+            if n > LONG_CHARS:
+                out.append("%sの「%s」(%d 字)" % (
+                    "%d 番" % c["no"] if c["no"] is not None else c["title"], name, n))
+    return out
+
+
 def hook_edit():
-    read_hook_input()
+    data = read_hook_input()
     if not is_stale():
         return
     projects = build()
     msg = "タスクボードを作り直しました(%d プロジェクト、%d 件)。" % (
         len(projects), sum(len(p["cards"]) for p in projects))
+    cwd = os.path.realpath(data.get("cwd") or os.getcwd())
+    for p in projects:
+        root = os.path.realpath(p["root"])
+        if cwd == root or cwd.startswith(root + os.sep):
+            found = long_fields(p)
+            if found:
+                msg += ("長い行があります: %s。カードは利用者が読むメモです。1〜2 文に直し(「最後の動き」は直近の 1 件だけ)、"
+                        "経緯は記録のファイルに書いて「場所」で指してください。") % "、".join(found)
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}},
                      ensure_ascii=False))
 
@@ -737,7 +935,7 @@ def hook_start():
             else:
                 due = "期限 %s" % c["due"].isoformat()
             if c["items"]:
-                due += "、項目 " + progress_label(c)
+                due += "、" + progress_label(c)
             if issue_keys(c):
                 due += "、課題 " + "、".join(issue_keys(c))
             lines.append("- %s [%s] %s(%s)" % (no, SECTION_NAMES[c["column"]], c["title"], due))

@@ -15,7 +15,7 @@ Claude Code でプロジェクトを進めるためのスキル集です。プ�
 | `00-kickoff` | `/00-kickoff` と入力 | プロジェクトを始める。標準構成の正本(`structure.md`)と雛形を持つ |
 | `00-checkup` | `/00-checkup` と入力 | 標準構成との差を点検し、直す |
 | `00-board` | `/00-board` と入力 | タスクボードを作り直して開く。`タスクボード.md` の書き方(`format.md`)を持つ |
-| `99-rules-documents` | 自動 | 設計書、手順書、報告書などを書くときのルール |
+| `99-rules-documents` | 自動 | 設計書、手順書、報告書などを書くときのルール。人が作業しながら読む手順書の書き方(`procedure.md`)と、HTML への変換(`scripts/proc2html.py`)を持つ |
 | `99-rules-materials` | 自動 | スライド、表、HTML、図などを作るときのルール |
 | `99-rules-code` | 自動 | IaC、スクリプト、コマンド実行のときのルール |
 | `99-rules-research` | 自動 | 調べて答えるときのルール |

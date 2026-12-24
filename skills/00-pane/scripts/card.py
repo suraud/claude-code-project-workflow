@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""タスクボードのカードの「最後の動き」を書く。カードを別の列へ移す。
+"""タスクボードのカードの「最後の動き」を書く。カードを別の列へ移す。カードに項目を足す。
 
 使い方:
   card.py move <番号> '<動きを 1〜2 文で>' [--note '<経緯に残す細部>'] [--no-check]
@@ -17,6 +17,10 @@
 「対応中」の節: 担当のペインが開いているカードを置く節。pane.py open が移し、close が戻す(このファイルの enter、leave、sync)。
 手では移さない。もとの節の名前は、カードの「戻る先」の行に持つ。戻すときは、戻る先が「やる」か「回答待ち」なら、
 その時点の項目で決める(済んでいない先頭の項目が「待ち:」なら「回答待ち」、そうでなければ「やる」)。ほかは、戻る先の節。
+  card.py add <番号> '<項目の文>'
+      - カードの項目の終わりに、済んでいない項目を 1 つ足す(番号は、いまの項目のいちばん大きい番号の次。
+        いまの項目に番号がなければ、番号を付けない)。いまある項目は、変えない
+      - 項目を足すために、タスクボードの全体を、その場で書いたスクリプトで読んで書き戻さない(ロックを取らないため)
   card.py keys
       - 全部のカードで、項目・次にやること・最後の動きに出てくる課題キーを「課題」の行に足す
 
@@ -30,7 +34,11 @@
 試しのときは、環境変数 CARD_LOCK で替えられる。
 
 カードの担当のペイン(環境変数 BOARD_CARD=番号。pane.py が付けて起動する)では、そのカードだけを書ける。
-ほかのカードの move・to と、全部のカードを書く keys は断る。続けて実行する board-check.py も、そのカードの課題だけを確かめる。
+ほかのカードの move・to・add と、全部のカードを書く keys は断る。続けて実行する board-check.py も、そのカードの課題だけを確かめる。
+
+連絡係(環境変数 BOARD_ROLE=liaison。pane.py liaison open が付けて起動する)では、担当のペインが開いていないカードだけを書ける
+(開いているカードは、そのペインが直す)。使えるのは move・to・add。続けての board-check.py は実行しない
+(一度出したコメントは次から出ないので、連絡係が読むと、メインが見落とす)。
 """
 import argparse
 import contextlib
@@ -302,6 +310,35 @@ def sync(board, open_nos):
     return out
 
 
+ITEM = re.compile(r"\s+- \[[ x]\] ")
+ITEM_NO = re.compile(r"\s+- \[[ x]\] (\d+)\.")
+
+
+def add_item(no, text, board):
+    """カードの項目の終わりに、済んでいない項目を 1 つ足す。いまある項目は、変えない。"""
+    text = " ".join(str(text or "").split())
+    if not text:
+        print("項目の文がない")
+        return 1
+    lines = board.read_text(encoding="utf-8").split("\n")
+    start, end = card_span(lines, no)
+    if start is None:
+        print("カード %s 番が、タスクボードにない" % no)
+        return 1
+    items = [i for i in range(start + 1, end) if ITEM.match(lines[i])]
+    nums = [int(m.group(1)) for m in (ITEM_NO.match(lines[i]) for i in items) if m]
+    last = max((i for i in range(start, end) if lines[i].strip()), default=start)
+    at = (items[-1] if items else last) + 1
+    head = "%d. " % (max(nums) + 1) if nums else ("" if items else "1. ")
+    lines.insert(at, "  - [ ] " + head + text)
+    added = add_keys(lines, start, end + 1)
+    board.write_text("\n".join(lines), encoding="utf-8")
+    print("カード %s 番に、項目を足した: %s%s" % (no, head, text))
+    if added:
+        print("「課題」の行に足した: " + "、".join(added))
+    return 0
+
+
 def keys(board):
     lines = board.read_text(encoding="utf-8").split("\n")
     out = []
@@ -332,19 +369,31 @@ def main():
     tp = sub.add_parser("to", help="カードを、別の列の先頭へ移す")
     tp.add_argument("no")
     tp.add_argument("where", choices=sorted(SECTIONS))
+    ad = sub.add_parser("add", help="カードに、済んでいない項目を 1 つ足す")
+    ad.add_argument("no")
+    ad.add_argument("text")
     sub.add_parser("keys")
     for sp in sub.choices.values():
         sp.add_argument("--board", default=str(BOARD))
         sp.add_argument("--history", default=str(HISTORY))
     a = ap.parse_args()
     only = (os.environ.get("BOARD_CARD") or "").strip().lstrip("#")
-    if only and (a.cmd not in ("move", "to") or a.no.lstrip("#") != only):
-        print("このペインは、カード %s 番の担当。ほかのカードは書き換えない(気づいたことは、利用者への報告に書く。直すのはメインのセッション)" % only)
+    if only and (a.cmd not in ("move", "to", "add") or a.no.lstrip("#") != only):
+        print("このペインは、カード %s 番の担当。ほかのカードは書き換えない(気づいたことは、`%s/pane.py tell 連絡係 '<気づいたこと>'` で送る。"
+              "連絡係が開いていないと出たら、利用者への報告に、「メインへ:」で始まる 1 行で書く)" % (only, common.CMD))
+        return 2
+    liaison = common.is_liaison()
+    if liaison and a.cmd not in ("move", "to", "add"):
+        print("連絡係が使えるのは、move・to・add だけ")
+        return 2
+    if liaison and a.no.lstrip("#") in common.open_cards():
+        print("カード %s 番は、担当のペインが開いている。連絡係は書き換えない(そのペインに `%s/pane.py tell %s '<知らせ>'` で知らせる)"
+              % (a.no.lstrip("#"), common.CMD, a.no.lstrip("#")))
         return 2
     if a.cmd == "move":
         with locked():
             rc = move(a.no.lstrip("#"), a.text, a.note, Path(a.board), Path(a.history))
-        if rc == 0 and not a.no_check and Path(a.board) == BOARD and common.backlog_on():
+        if rc == 0 and not a.no_check and not liaison and Path(a.board) == BOARD and common.backlog_on():
             # 「最後の動き」のあとに Backlog を確かめ忘れるのを、なくす(担当者・期限日のずれを、その場で拾う)
             print("\n--- board-check.py --force(出力は全部読む)---", flush=True)
             subprocess.run([sys.executable, str(common.SCRIPTS / "board-check.py"), "--force"])
@@ -352,6 +401,9 @@ def main():
     if a.cmd == "to":
         with locked():
             return to(a.no.lstrip("#"), a.where, Path(a.board))
+    if a.cmd == "add":
+        with locked():
+            return add_item(a.no.lstrip("#"), a.text, Path(a.board))
     with locked():
         return keys(Path(a.board))
 

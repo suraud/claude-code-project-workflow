@@ -23,6 +23,14 @@ HISTORY_REL = Path("docs/00_前提/タスクボード_経緯.md")
 FIRST_HEAD = "このペインは、タスクボードのカード"  # pane.py が渡す最初の指示の書き出し(hook が、利用者の発言と見分ける)
 DOING = "対応中"   # 担当のペインが開いているカードを置く節の、見出しの語(pane.py open が移し、close が戻す)
 BACK = "戻る先"    # 「対応中」のカードが持つ行の名前。値は、もとの節の名前
+NOTE_HEAD = "【連絡】"  # メイン・連絡係・スクリプトが、ペインの入力欄に入れる文の書き出し(hook が、利用者の発言と見分ける)
+LIAISON_HEAD = "このペインは、連絡係"  # pane.py が連絡係に渡す最初の指示の書き出し
+LIAISON = "liaison"  # 連絡係の印(環境変数 BOARD_ROLE と、ペインの印 @board_role の値)
+
+
+def is_liaison():
+    """このセッションが、連絡係か(pane.py liaison open が、環境変数 BOARD_ROLE を付けて起動する)。"""
+    return (os.environ.get("BOARD_ROLE") or "").strip() == LIAISON
 
 
 def find_root():

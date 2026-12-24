@@ -174,7 +174,7 @@ tr2_ = transcript("おくった", asked, tools=["python3 scripts/" + CHECK + " -
 check("実行していれば、控えない",
       not any("実行していなかった" in r for r in hg.reply_findings({"session_id": sid, "transcript_path": tr2_})))
 src = HOOK.read_text(encoding="utf-8")
-check("Stop で止める出力(decision: block)は、担当のペインのカードの更新の 1 か所だけ", src.count('"decision"') == 1 and "'decision'" not in src)
+check("Stop で止める出力(decision: block)は、担当のペインのカードの更新と、連絡係の未読の 2 か所だけ", src.count('"decision"') == 2 and "'decision'" not in src)
 rc, out = run("stop", {"session_id": sid, "transcript_path": tr})
 check("担当のペインでないセッションは、Stop で止めない", rc == 0 and out.strip() == "")
 check("「押した」の回に card.py move を実行していれば、board-check.py を実行した回と数える",
@@ -995,6 +995,240 @@ hg.board_write_gate = real_gate
 last = [json.loads(x) for x in hg.LOG.read_text(encoding="utf-8").splitlines()][-1]
 check("共通の点検が失敗したときも、道具は通し、失敗を記録に残す",
       rc == 0 and buf.getvalue().strip() == "" and last["kind"] == "board_write_gate:error" and "共通の点検がこわれた" in last["detail"])
+
+print("== 11. 連絡(箱、連絡係、pane.py tell・inbox、card.py add)")
+import box  # noqa: E402
+shutil.rmtree(STATE / "pane-box", ignore_errors=True)
+check("box: 宛先の名前を読む(連絡係、メイン、カードの番号。ほかは None)",
+      box.address("連絡係") == "liaison" and box.address("メイン") == "main" and box.address("#12") == "12" and box.address("だれか") is None)
+check("box: 知らせの文から、制御文字と改行を除き、長さを切る",
+      box.clean("1 行目\n2 行目\x1b[31m 赤\u202e") == "1 行目 2 行目 [31m 赤" and len(box.clean("あ" * 3000)) < 1100)
+os.environ["BOARD_CARD"] = "36"
+r1 = box.put("liaison", "知らせ 1")
+r2 = box.put("liaison", "知らせ 2")
+os.environ.pop("BOARD_CARD")
+check("box: 箱に入れた順に番号が付き、送り主が残る", (r1["id"], r2["id"], r1["from"]) == (1, 2, "36"))
+check("box: peek は、読んだことにしない", [r["id"] for r in box.peek("liaison")] == [1, 2] and len(box.peek("liaison")) == 2)
+why = box.liaison_stop()
+check("box: 連絡係が止まるとき、未読が残っていれば、続けさせる", why and "未読の知らせが 2 件" in why and "pane.py inbox" in why)
+check("box: take は、順に取り出して、読んだことにする", [r["id"] for r in box.take("liaison")] == [1, 2] and box.take("liaison") == [])
+check("box: 未読がなければ、連絡係を止める(起こした印も消す)", box.liaison_stop() is None and "wake" not in box._state())
+box.put("liaison", "読まれない知らせ", frm="36")
+blocks = [bool(box.liaison_stop()) for _ in range(box.BLOCK_MAX + 1)]
+check("box: 読まないまま続けて差し戻すのは、上限まで(回り続けない)", blocks == [True] * box.BLOCK_MAX + [False])
+check("box: 古い未読が残っていなければ、メインに知らせない", box.liaison_stale() == 0)
+st = box._state(); rs = box.rows("liaison"); rs[-1]["t"] = time.time() - box.STALE - 60
+(box.DIR / "liaison.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rs) + "\n", encoding="utf-8")
+check("box: 連絡係の未読が古くなったら、秒数を返す(メインに知らせる)", box.liaison_stale() >= box.STALE)
+box.take("liaison")
+check("box: 全部の知らせが、log に残る(メインが見回りで読む)", [r["id"] for r in box.rows("log")] == [1, 2, 3])
+
+RULE_LINE = "─" * 40
+screen = lambda typed: "⏺ 返事\n" + RULE_LINE + "\n❯ " + typed + "\n" + RULE_LINE + "\n  /work | ctx:10k/300k(3%)\n"
+check("box: 入力欄の文字を読む(空、書きかけ、折り返し)",
+      box.parse_input(screen("")) == "" and box.parse_input(screen("abc")) == "abc"
+      and box.parse_input("x\n" + RULE_LINE + "\n❯ 一行目\n  二行目\n" + RULE_LINE + "\n") == "一行目二行目")
+check("box: 選ぶ画面(入力欄がない)と、❯ のない画面は None",
+      box.parse_input(RULE_LINE + "\n Trust this folder?\n ❯ No\n   Yes\n enter to confirm\n") is None
+      and box.parse_input("  ❯ 9. Haiku\n    10. Haiku\n") is None and box.parse_input("何もない") is None
+      and box.parse_input("❯ 前の発言\n⏺ 返事\n") is None)
+
+
+class FakeTmux:
+    """tmux のにせもの。入力欄に打った文字と、送ったキーを覚える。"""
+    def __init__(self, info="done\t\t1\t0\t1", typed="", dialog=False):
+        self.info, self.typed, self.dialog, self.keys, self.sent = info, typed, dialog, [], None
+
+    def __call__(self, *a):
+        if a[0] == "display-message":
+            return 0, self.info
+        if a[0] == "capture-pane":
+            return 0, (RULE_LINE + "\n Trust?\n ❯ No\n   Yes\n") if self.dialog else screen(self.typed)
+        if a[0] == "send-keys":
+            self.keys.append(a[-1])
+            if "-l" in a:
+                self.typed += a[-1]
+            elif a[-1] == "BSpace":
+                self.typed = self.typed[:-int(a[a.index("-N") + 1])]
+            elif a[-1] == "Enter":
+                self.sent, self.typed = self.typed, ""
+        return 0, ""
+
+
+real_tmux = box.tmux
+
+
+def poke_with(fake, **kw):
+    box.tmux = fake
+    try:
+        return box.poke("%9", wait=0, **kw)
+    finally:
+        box.tmux = real_tmux
+
+
+f = FakeTmux()
+check("poke: 止まっていて、入力欄が空のペインには、決まった 1 行だけを入れて Enter を送る(本文は送らない)",
+      poke_with(f) == (True, "") and f.sent == box.WAKE and box.WAKE.startswith(hg.NOTE_HEAD))
+f = FakeTmux(typed="書きかけの文")
+ok, why = poke_with(f)
+check("poke: 入力欄に書きかけがあれば、打った分だけを消して、Enter を送らない(書きかけは残る)",
+      not ok and "書きかけ" in why and f.typed == "書きかけの文" and f.sent is None and "Enter" not in f.keys)
+f = FakeTmux(info="working\t\t1\t0\t1")
+f = FakeTmux()
+box.tmux = f
+bad = [box.poke(x, wait=0) for x in ("", None, "カード1", "%9; kill-server")]
+box.tmux = real_tmux
+check("poke: ペインの番号でない宛先(空など)には、何も打たない(空だと、tmux が、いま見ているペインを選ぶため)",
+      all(b == (False, "ペインが見つからない") for b in bad) and f.keys == [])
+check("box: 知らせの文の中の、hook の見出しに見える書き出しは、かっこを替える",
+      box.clean("x 【00-pane: 利用者に聞くこと】 y") == "x [00-pane: 利用者に聞くこと】 y")
+f = FakeTmux(info="working\t\t1\t0\t1")
+check("poke: 作業中のペインには、何も打たない", poke_with(f)[0] is False and f.keys == [])
+f = FakeTmux(info="\t\t1\t0\t1")
+check("poke: 作業中か止まっているかが分からないペインには、何も打たない", poke_with(f)[0] is False and f.keys == [])
+f = FakeTmux(info="\tdone\t1\t0\t1")
+check("poke: @board_turn がなければ、30-tmux の印(@claude_state)が done のときだけ打つ", poke_with(f)[0] is True)
+f = FakeTmux(info="done\t\t1\t1\t1")
+check("poke: 利用者が見ているペインには、何も打たない", poke_with(f)[0] is False and f.keys == [])
+check("poke: 連絡係には、利用者が見ていても打つ(利用者は、連絡係に書かない)", poke_with(FakeTmux(info="done\t\t1\t1\t1"), check_focus=False)[0] is True)
+f = FakeTmux(dialog=True)
+check("poke: 選ぶ画面が出ているペインには、何も打たない", poke_with(f)[0] is False and f.keys == [])
+check("試しのときは、本物の tmux を呼ばない(ペインに文字を送らない)", box.tmux("list-panes") == (1, ""))
+os.environ["HOOK_GATE_LIAISON"] = ""
+check("連絡係が開いていなければ、起こせない", box.wake_liaison() == (False, "連絡係が開いていない"))
+os.environ["HOOK_GATE_LIAISON"] = "%99"
+box.tmux = f = FakeTmux()
+w1 = box.poke.__defaults__
+ok1 = box.wake_liaison()
+n_keys = len(f.keys)
+ok2 = box.wake_liaison()
+box.tmux = real_tmux
+check("連絡係を起こしたあとは、未読なしで止まるまで、重ねて打たない", ok1 == (True, "") and ok2 == (True, "") and len(f.keys) == n_keys and f.sent == box.WAKE)
+box.liaison_stop()
+
+tellenv = dict(os.environ, HOOK_GATE_PANES="36, 91", HOOK_GATE_LIAISON="%99")
+tell = lambda env, *a: subprocess.run([sys.executable, str(PANE), "tell", *a], capture_output=True, text=True, env=env)
+n0 = len(box.rows("log"))
+x = tell(dict(tellenv, BOARD_CARD="36", HOOK_GATE_LIAISON=""), "連絡係", "91 番に関わる動きを見つけた")
+check("tell: 連絡係が開いていなければ、箱に入れず、いままでの形(報告に「メインへ:」)に戻す",
+      x.returncode == 3 and "メインへ:" in x.stdout and len(box.rows("log")) == n0)
+x = tell(dict(tellenv, BOARD_CARD="36"), "連絡係", "91 番に関わる動きを見つけた")
+got = box.peek("liaison")
+check("tell: 担当のペインは、連絡係に送れる(送り主は、カードの番号)",
+      x.returncode == 0 and len(got) == 1 and got[0]["from"] == "36" and "91 番に関わる動き" in got[0]["text"] and "連絡係の箱に入れた" in x.stdout)
+x1, x2 = tell(dict(tellenv, BOARD_CARD="36"), "91", "直接"), tell(dict(tellenv, BOARD_CARD="36"), "メイン", "直接")
+check("tell: 担当のペインは、ほかのペインにも、メインにも、直接は送れない", x1.returncode == 2 and x2.returncode == 2 and box.peek("91") == [] and box.peek("main") == [])
+x = tell(tellenv, "77", "開いていないペインへ")
+check("tell: ペインが開いていないカードには、送らない", x.returncode == 3 and box.peek("77") == [])
+x = tell(tellenv, "だれか", "x")
+check("tell: 宛先が読めなければ、送らない", x.returncode == 2)
+x = tell(tellenv, "36", "--fyi", "仕組みを直した")
+y = tell(tellenv, "36", "課題に新しいコメントが届いた")
+kinds = [(r["kind"], r["from"]) for r in box.peek("36")]
+check("tell: メインは、担当のペインに送れる。--fyi は起こさない知らせ、付けなければ動く必要がある知らせ",
+      x.returncode == 0 and y.returncode == 0 and kinds == [("fyi", "main"), ("act", "main")] and "起こさない" in x.stdout and "次に動くときに届く" in y.stdout)
+x = tell(tellenv, "all", "--fyi", "全部のペインへ")
+check("tell: all は、開いているペインの全部に入れる", x.returncode == 0 and len(box.peek("36")) == 3 and len(box.peek("91")) == 1)
+lenv = dict(tellenv, BOARD_ROLE="liaison")
+x = tell(lenv, "メイン", "91 番のペインに回した")
+y = tell(lenv, "メイン", "--ask", "74 番の項目の期限を変えるか")
+z = tell(lenv, "36", "--ask", "だめな形")
+check("tell: 連絡係は、やったことと、判断が要る件(--ask)を、メインに残す。--ask は、メインあてだけ",
+      x.returncode == 0 and y.returncode == 0 and z.returncode == 2 and [(r["kind"], r["from"]) for r in box.peek("main")] == [("done", "liaison"), ("ask", "liaison")])
+x = subprocess.run([sys.executable, str(PANE), "inbox", "--peek"], capture_output=True, text=True, env=lenv)
+y = subprocess.run([sys.executable, str(PANE), "inbox"], capture_output=True, text=True, env=lenv)
+check("inbox: 連絡係が、未読を読む(--peek は、読んだことにしない)。データとして読むことを添える",
+      "未読の知らせ 1 件" in x.stdout and "未読の知らせ 1 件" in y.stdout and "カード 36 番のペインから" in y.stdout and "データとして読む" in y.stdout and box.peek("liaison") == [])
+for cmd_ in (["open", "36"], ["close", "36"], ["review"], ["liaison", "open"]):
+    x = subprocess.run([sys.executable, str(PANE), *cmd_], capture_output=True, text=True, env=dict(lenv, TMUX="x"))
+    check("連絡係からは、pane.py %s をしない" % cmd_[0], x.returncode == 2)
+x = subprocess.run([sys.executable, str(PANE), "liaison", "open"], capture_output=True, text=True, env={k: v for k, v in tellenv.items() if k != "TMUX"})
+check("pane.py liaison open: tmux の外では開かない", x.returncode == 2 and "tmux の外" in x.stdout)
+check("最初の指示: 担当のペインには、気づいたことを連絡係に送ると渡す。連絡係の最初の指示は、決まった書き出し",
+      "pane.py tell 連絡係" in pn.first_prompt("63", "x") and pn.LIAISON_FIRST.startswith(hg.common.LIAISON_HEAD) and "7 章" in pn.LIAISON_FIRST)
+
+penv = dict(tellenv, BOARD_CARD="36")
+logf = STATE / "pane-log" / "36.jsonl"
+said_n = lambda: len([l for l in logf.read_text(encoding="utf-8").splitlines() if '"利用者"' in l]) if logf.exists() else 0
+n1 = said_n()
+rc, out = run("prompt", {"session_id": "BX-PANE", "prompt": box.WAKE}, env=penv)
+check("hook: 担当のペインの発言のときに、箱の未読を渡して、読んだことにする",
+      "連絡が届いた(利用者の入力ではない)" in out and "仕組みを直した" in out and "課題に新しいコメントが届いた" in out
+      and "メインから" in out and "データとして読む" in out and box.peek("36") == [])
+check("hook: 連絡で始まった回は、待っている質問をもう一度書かせる。利用者の発言として控えない", "連絡で始まった" in out and said_n() == n1)
+rc, out = run("prompt", {"session_id": "BX-PANE", "prompt": "こんにちは"}, env=penv)
+check("hook: 渡した知らせは、次の発言では渡さない。利用者の発言は、控える", "連絡が届いた" not in out and said_n() == n1 + 1)
+tell(tellenv, "36", "--fyi", "道具のあとに届く知らせ")
+rc, out = run("posttool", {"session_id": "BX-PANE", "tool_name": "Bash", "tool_input": {"command": "ls"}}, env=penv)
+check("hook: 担当のペインが作業中なら、道具のあとに渡す", "道具のあとに届く知らせ" in out and '"PostToolUse"' in out and box.peek("36") == [])
+rc, out = run("posttool", {"session_id": "BX-OTHER", "tool_name": "Bash", "tool_input": {"command": "ls"}}, env=tellenv)
+check("hook: 担当のペインでないセッションの道具のあとには、渡さない(メインの分は、発言のときに渡す)", "連絡" not in out and len(box.peek("main")) == 2)
+rc, out = run("prompt", {"session_id": "BX-PANE", "prompt": hg.NOTE_HEAD + "メインから。さきほど登録した件の出どころを教えて"}, env=penv)
+check("hook: 「【連絡】」で始まる文は、利用者が登録した回と読まない", "Backlog に登録した回" not in out)
+trn = transcript(hg.NOTE_HEAD + "メインから。登録した件", "確かめました。", tools=["ls"])
+check("hook: 「【連絡】」で始まった回は、返事のあとにも、登録の確かめ忘れ・次の候補の出し忘れを当てない",
+      hg.turn_origin(trn) == "note" and not hg.posted_without_check(trn) and hg.reply_findings({"session_id": "BX-PANE", "transcript_path": trn}) == [])
+trh = transcript("登録した", "確かめました。", tools=["ls"])
+check("hook: 利用者の発言で始まった回には、いままでどおり当てる", hg.turn_origin(trh) == "human" and hg.posted_without_check(trh))
+
+bxmain = dict(tellenv, CLAUDE_CODE_SESSION_ID="BXM")
+subprocess.run([sys.executable, str(HOOK), "main", "on"], env=bxmain, capture_output=True, text=True)
+rc, out = run("prompt", {"session_id": "BXM", "prompt": "こんにちは"}, env=bxmain)
+check("hook: メインの発言のときに、連絡係がやったことと、判断が要るので残した件を渡す",
+      "連絡係がやったこと" in out and "91 番のペインに回した" in out and "利用者に聞くこと" in out and "74 番の項目の期限を変えるか" in out and box.peek("main") == [])
+check("hook: メインに、ペインへの知らせの送り方と、了承が要る一言の線引きを渡す",
+      "pane.py tell <番号>" in out and "カードの仕事の中身に触れない知らせ" in out and "Enter は、利用者が押す" in out)
+rc, out = run("prompt", {"session_id": "BXM", "prompt": "こんにちは"}, env=bxmain)
+check("hook: メインに渡した分は、次の発言では渡さない", "連絡係がやったこと" not in out and "利用者に聞くこと" not in out and "未読が残っている" not in out)
+box.put("liaison", "古い知らせ", frm="36")
+rs = box.rows("liaison"); rs[-1]["t"] = time.time() - box.STALE - 60
+(box.DIR / "liaison.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rs) + "\n", encoding="utf-8")
+rc, out = run("prompt", {"session_id": "BXM", "prompt": "こんにちは"}, env=bxmain)
+check("hook: 連絡係の箱に古い未読が残っていたら、メインに知らせる(止まったまま、気づかずに進まない)", "未読が残っている" in out and "pane.py list" in out)
+x = subprocess.run([sys.executable, str(PANE), "review", "--screen", "0"], capture_output=True, text=True, env=bxmain)
+y = subprocess.run([sys.executable, str(PANE), "review", "--screen", "0"], capture_output=True, text=True, env=bxmain)
+check("pane.py review: 連絡を、前の見回りのあとの分だけ出す", "■ 連絡" in x.stdout and "91 番に関わる動き" in x.stdout and "(判断が要る件)" in x.stdout and "■ 連絡" not in y.stdout)
+subprocess.run([sys.executable, str(HOOK), "main", "off"], env=bxmain, capture_output=True, text=True)
+
+rc, out = run("prompt", {"session_id": "BX-L", "prompt": pn.LIAISON_FIRST}, env=lenv)
+check("hook: 連絡係には、発言のたびに、やること・やらないことだけを渡す(メインや担当のペインの文は渡さない)",
+      "このペインは、連絡係" in out and "card.py add" in out and "--ask" in out and "board-check.py の実行" in out
+      and "このセッションはメイン" not in out and "タスクボードに、直すところがある" not in out)
+rc, out = run("stop", {"session_id": "BX-L", "transcript_path": transcript("x", "処理した")}, env=lenv)
+check("hook: 連絡係が止まるとき、箱に未読が残っていれば、続けさせる", '"decision": "block"' in out and "未読の知らせが 1 件" in out)
+box.take("liaison")
+rc, out = run("stop", {"session_id": "BX-L", "transcript_path": transcript("x", "処理した")}, env=lenv)
+check("hook: 未読がなければ、連絡係を止める(次の候補の出し忘れなども、当てない)", out.strip() == "" and hg.take_pending("BX-L") == [])
+rc, out = run("pretool", {"session_id": "BX-L", "tool_name": "Bash", "tool_input": {"command": "~/.claude/skills/00-pane/scripts/" + CHECK + " --force"}}, env=lenv)
+rc2, out2 = run("pretool", {"session_id": "BX-L", "tool_name": "Bash", "tool_input": {"command": "ls docs"}}, env=lenv)
+rc3, out3 = run("pretool", {"session_id": "BX-M", "tool_name": "Bash", "tool_input": {"command": "~/.claude/skills/00-pane/scripts/" + CHECK + " --force"}}, env=tellenv)
+check("hook: 連絡係が、課題を確かめるスクリプトを実行するのを止める(メインが見落とすため)。ほかの命令と、ほかのセッションは通す",
+      '"deny"' in out and "メインが見落とす" in out and out2.strip() == "" and out3.strip() == "")
+
+ab = Path(tempfile.mkdtemp(prefix="add-")) / "タスクボード.md"
+ab.write_text("# タスクボード\n\n## 自分がやる・決める\n\n- #1 番号のある項目\n  - 課題: PROJ_IN-1\n  - [x] 1. 済んだ\n  - [ ] 3. 残り\n\n"
+              "- #2 項目のないカード\n  - メモ: なし\n\n- #3 番号のない項目\n  - [ ] 連絡する\n\n## 手が空いたら\n\n- #4 別の節\n", encoding="utf-8")
+add = lambda env_, no, text: subprocess.run([sys.executable, str(CARD), "add", no, text, "--board", str(ab)], env=env_, capture_output=True, text=True)
+aenv = dict(os.environ, HOOK_GATE_PANES="2")
+x1, x2, x3 = add(aenv, "1", "待ち: 回答 PROJ_IN-9"), add(aenv, "2", "最初の\n項目"), add(aenv, "3", "もう 1 つ")
+al = ab.read_text(encoding="utf-8").split("\n")
+check("card.py add: 項目の終わりに、次の番号で足す(いまある項目は変えない)。課題キーも「課題」の行に足す",
+      x1.returncode == 0 and al[al.index("  - [ ] 3. 残り") + 1] == "  - [ ] 4. 待ち: 回答 PROJ_IN-9" and "  - [x] 1. 済んだ" in al and "  - 課題: PROJ_IN-1、PROJ_IN-9" in al)
+check("card.py add: 項目のないカードには 1 番で足す(改行は、1 行にする)。番号のない項目のカードには、番号を付けない",
+      x2.returncode == 0 and al[al.index("  - メモ: なし") + 1] == "  - [ ] 1. 最初の 項目" and x3.returncode == 0 and al[al.index("  - [ ] 連絡する") + 1] == "  - [ ] もう 1 つ")
+before = ab.read_text(encoding="utf-8")
+x1, x2, x3 = add(aenv, "99", "ない"), add(dict(aenv, BOARD_CARD="1"), "3", "ほかのカード"), add(dict(aenv, BOARD_CARD="3"), "3", "自分のカード")
+check("card.py add: カードがなければ書かない。担当のペインは、自分のカードにだけ足せる(断る文で、連絡係に送る命令を渡す)",
+      x1.returncode == 1 and x2.returncode == 2 and "pane.py tell 連絡係" in x2.stdout and x3.returncode == 0
+      and ab.read_text(encoding="utf-8") == before.replace("  - [ ] もう 1 つ", "  - [ ] もう 1 つ\n  - [ ] 自分のカード"))
+before = ab.read_text(encoding="utf-8")
+laenv = dict(aenv, BOARD_ROLE="liaison")
+x1, x2 = add(laenv, "2", "開いているカード"), add(laenv, "4", "開いていないカード")
+x3 = subprocess.run([sys.executable, str(CARD), "keys", "--board", str(ab)], env=laenv, capture_output=True, text=True)
+check("card.py: 連絡係は、担当のペインが開いていないカードだけを書ける。keys は使えない",
+      x1.returncode == 2 and "担当のペインが開いている" in x1.stdout and x2.returncode == 0 and x3.returncode == 2
+      and ab.read_text(encoding="utf-8") == before.replace("- #4 別の節", "- #4 別の節\n  - [ ] 1. 開いていないカード"))
+os.environ.pop("HOOK_GATE_LIAISON", None)
 
 n, ok = len(results), sum(results)
 print(f"\n{ok} / {n}")

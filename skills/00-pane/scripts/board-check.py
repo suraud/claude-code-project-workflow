@@ -17,6 +17,10 @@
   - 「待ち:」の項目の期限が、その課題の期限日とずれているもの
   - 担当が自分で、完了していないのに、どのカードにもない課題
 - 自分あてのお知らせ(Backlog の画面のベルと同じ一覧)のうち、カードにない課題のものを、課題ごとに 1 行で出す
+- コメントの本文に、自分の名前(設定の name_mark)が出ている行があれば、その行を、切らずに出す(カードの課題の
+  コメントでも、カードにない課題のお知らせでも)。依頼は、本文の途中の「○○さん:…していただけますか」の行に
+  書かれることがあり、本文の先頭だけを読むと落とすため。引用の行(> で始まる)と CC の行は除く。
+  1 つのコメントにつき 5 行まで、1 行 300 字まで。名前を設定していなければ、何も出さない
 - 自分が起票・更新・コメントした課題(自分の最近の動き 100 件)のうち、完了していないのに、
   どのカードの「課題」の行にもないものを出す。カードに足すか、完了するか、--ignore で外すまで、毎回出す。
   外したあとに自分が動くと、また出す
@@ -34,8 +38,8 @@
 
 プロジェクトの設定(.claude/00-pane.json。どれも、なくてよい):
   issue_key_filter  カードにない課題の注意で、見る課題キーを絞る正規表現(例: "PROJ")。なければ、全部の課題を見る
-  name_mark         自分の名前の一部。お知らせの本文にあれば ★ を付けて先に出す。「課題の期限日」の行の担当にあれば、
-                    その課題の期限日も「今日の案」に数える
+  name_mark         自分の名前の一部。お知らせの本文にあれば ★ を付けて先に出す。コメントの本文で、この文字が出ている行を、
+                    切らずに出す。「課題の期限日」の行の担当にあれば、その課題の期限日も「今日の案」に数える
   auto_issue_re     自動で立つ課題(監視のアラートなど)の件名の正規表現。お知らせの注意から除く
   auto_sender_re    自動の送り主の名前の正規表現。お知らせの注意から除く
 """
@@ -230,6 +234,38 @@ def touched(found, state):
               f"`{common.CMD}/board-check.py --ignore {key}`")
 
 
+CC_LINE = re.compile(r"^(CC|ＣＣ)\s*[:：]", re.I)
+NAME_LINES_MAX, NAME_LINE_CHARS = 5, 300
+
+
+def name_lines(content, name_mark=None):
+    """本文のうち、自分の名前(設定の name_mark)が出ている行。引用の行と CC の行は除く。同じ行は 1 回だけ。
+
+    依頼は、本文の途中の「○○さん:…していただけますか」の行に書かれることがある。コメントの先頭だけを読むと
+    落とすので、その行を、スクリプトが抜き出して出す。あて先だけの行(名前だけの行)も、そのまま返す
+    (あて先に入っていることも、読む合図になるため)。name_mark がなければ、何も返さない。
+    """
+    name_mark = NAME_MARK if name_mark is None else name_mark
+    out = []
+    if not name_mark:
+        return out
+    for line in str(content or "").splitlines():
+        line = line.strip()
+        if name_mark not in line or line.startswith(">") or CC_LINE.match(line):
+            continue
+        if line not in out:
+            out.append(line)
+    return out
+
+
+def print_name_lines(lines, where):
+    """名前が出ている行を、先頭の 90 字で切らずに出す(1 つのコメントにつき 5 行まで、1 行 300 字まで)。"""
+    for line in lines[:NAME_LINES_MAX]:
+        print(f"  → 「{NAME_MARK}」が出ている行: 「{quoted(line, NAME_LINE_CHARS)}」。依頼なら、{where}")
+    if len(lines) > NAME_LINES_MAX:
+        print(f"  → 「{NAME_MARK}」が出ている行は、ほかに {len(lines) - NAME_LINES_MAX} 行。課題で全文を読む")
+
+
 def notified(found, state, now):
     """自分あてのお知らせのうち、カードにない課題のものを、課題ごとに 1 行で出す。
 
@@ -253,9 +289,10 @@ def notified(found, state, now):
         if (AUTO_RE and AUTO_RE.search(issue.get("summary") or "")) or (AUTO_SENDER and AUTO_SENDER.search(sender)):
             continue
         text = (n.get("comment") or {}).get("content") or issue.get("description") or ""
-        g = groups.setdefault(key, {"n": 0, "me": False, "who": [], "summary": issue.get("summary") or ""})
+        g = groups.setdefault(key, {"n": 0, "me": False, "who": [], "lines": [], "summary": issue.get("summary") or ""})
         g["n"] += 1
         g["me"] = g["me"] or bool(NAME_MARK and NAME_MARK in text)
+        g["lines"] += [l for l in name_lines(text) if l not in g["lines"]]
         g["last"] = datetime.fromisoformat(n["created"].replace("Z", "+00:00")).astimezone(JST)
         who = short_name(n.get("sender"))
         if who not in g["who"]:
@@ -263,6 +300,10 @@ def notified(found, state, now):
     for key, g in sorted(groups.items(), key=lambda kv: (not kv[1]["me"], kv[0])):
         mark = "★ " if g["me"] else ""
         print(f"注意(カードにない課題のお知らせ): {mark}{key} {g['n']} 件 最後 {g['last']:%m/%d %H:%M} {quoted('、'.join(g['who'][:3]), 60)} | {quoted(g['summary'], 50)}")
+        if g["lines"]:
+            print_name_lines(g["lines"], "カードにする(判断の前に、そのコメントの全文を課題で読む)")
+        elif g["me"]:
+            print(f"  → 「{NAME_MARK}」は、CC か引用の行にだけ出ている")
 
 
 # 相手が「あとでやる」と書いた言い回し。済みにする前に「待ち:」の項目に起こすため
@@ -324,6 +365,7 @@ def show(key, numbers, c, read_by=()):
     )
     if c["createdUser"]["id"] == my_id():  # 自分のコメントの中の言い回しには、印を付けない
         return
+    print_name_lines(name_lines(c.get("content")), f"カード {'・'.join(numbers)} 番の項目にあるかを確かめ、なければ足す")
     for p in promises(c.get("content")):
         print(f"  → あとでやると書いている: 「{quoted(p, 80)}」。カード {'・'.join(numbers)} 番に「待ち:」の項目があるかを確かめ、なければ足す")
 

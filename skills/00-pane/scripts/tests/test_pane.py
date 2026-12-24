@@ -745,6 +745,45 @@ check("Backlog の原文の制御文字と、見えない書式の文字は、�
 check("原文の断りは、最初の 1 回だけ、原文より前に出す", out.startswith(bc.QUOTE_NOTE + "\n") and out.count(bc.QUOTE_NOTE) == 1)
 check("あとでやると書いた文は、かぎかっこの中に、原文として出す", "あとでやると書いている: 「後ほど連絡します。」" in out)
 check("担当の名前の制御文字も除く(タスクボードの「課題の期限日」の行に入るため)", bc.short_name({"name": "[A]山\x1b田"}) == "山田")
+C860 = ("佐藤さん\nCC：山田さん\n\nご対応ありがとうございます。\n** 3. 踏み台で道具を動かす準備（山田さん・佐藤さん）\n"
+        "- 山田さん：踏み台に、Docker か PHP があるかを見ていただけますか。1月4日までにお願いします\n> 山田さんに聞きます\n- 佐藤さん：時間を教えてください")
+check("名前の行: 本文の途中の依頼の行を抜き出す(CC と引用の行は除く)",
+      bc.name_lines(C860) == ["** 3. 踏み台で道具を動かす準備（山田さん・佐藤さん）", "- 山田さん：踏み台に、Docker か PHP があるかを見ていただけますか。1月4日までにお願いします"])
+check("名前の行: CC にだけ名前があるコメントと、本文のないコメントは、何も返さない",
+      bc.name_lines("大西様\nCC：佐藤さん、山田さん\n\nご対応ありがとうございます。") == [] and bc.name_lines(None) == [])
+check("名前の行: 設定に name_mark がなければ、何も返さない", bc.name_lines(C860, name_mark="") == [])
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    bc.print_name_lines(["山田さん：" + "あ" * 250 + "\x1b[2J"] + ["山田 %d" % i for i in range(6)], "カードにする")
+out = buf.getvalue()
+check("名前の行: 依頼の行を、先頭の 90 字で切らずに出す。6 行目からは、残りの行数を出す。制御文字は除く",
+      "あ" * 250 in out and out.count("が出ている行: ") == 5 and "ほかに 2 行" in out and "\x1b" not in out)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    bc.show("PROJ_X-1", ["36"], {"id": 97, "created": "2026-12-23T01:00:00Z", "changeLog": [], "content": C860, "createdUser": {"id": 2, "name": "相手"}})
+    bc.show("PROJ_X-1", ["36"], {"id": 96, "created": "2026-12-23T01:00:00Z", "changeLog": [], "content": C860, "createdUser": {"id": bc.my_id(), "name": "自分"}})
+out = buf.getvalue()
+check("名前の行: カードの課題のコメントに、名前が出ている行を出す。自分のコメントでは出さない",
+      out.count("「山田」が出ている行: 「- 山田さん：踏み台に、Docker か PHP があるかを見ていただけますか。1月4日までにお願いします」。依頼なら、カード 36 番の項目にあるかを確かめ、なければ足す") == 1
+      and out.count("が出ている行: ") == 2)
+real_api = bc.api
+stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+bc.api = lambda path, params=None: [
+    {"id": 5, "created": stamp, "issue": {"issueKey": "PROJ_X-860", "summary": "踏み台"}, "sender": {"name": "佐藤"}, "comment": {"content": C860}},
+    {"id": 6, "created": stamp, "issue": {"issueKey": "PROJ_X-861", "summary": "CC だけ"}, "sender": {"name": "佐藤"}, "comment": {"content": "大西様\nCC：山田さん\n\n了解です。"}},
+    {"id": 7, "created": stamp, "issue": {"issueKey": "PROJ_X-862", "summary": "名前なし"}, "sender": {"name": "佐藤"}, "comment": {"content": "了解です。"}}]
+buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(buf):
+        bc.notified(set(), {}, datetime.now(bc.JST))
+finally:
+    bc.api = real_api
+out = buf.getvalue().split("\n")
+at = lambda key: next(i for i, l in enumerate(out) if key in l)
+check("名前の行: カードにない課題のお知らせでは、注意の行のすぐ下に出す。CC にだけ名前があれば、そう出す。名前がなければ、何も足さない",
+      out[at("PROJ_X-860")].startswith("注意(カードにない課題のお知らせ): ★ PROJ_X-860") and "依頼なら、カードにする(判断の前に、そのコメントの全文を課題で読む)" in out[at("PROJ_X-860") + 2]
+      and out[at("PROJ_X-861") + 1] == "  → 「山田」は、CC か引用の行にだけ出ている"
+      and "★" not in out[at("PROJ_X-862")] and (len(out) <= at("PROJ_X-862") + 1 or not out[at("PROJ_X-862") + 1].startswith("  →")))
 for k in ("BACKLOG_BASE_URL", "BACKLOG_API_KEY"):
     os.environ.pop(k, None)
 st2.unlink()

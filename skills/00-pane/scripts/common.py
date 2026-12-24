@@ -1,0 +1,136 @@
+"""00-pane のスクリプトが共通で使う部品: プロジェクトの場所、設定、状態の置き場、プロジェクトだけの点検の読み込み。
+
+スクリプトは skill のフォルダにあり、どのプロジェクトからも同じものを呼ぶ。どのプロジェクトのタスクボードを
+読み書きするかは、次の順で決める。
+  1. 環境変数 BOARD_ROOT があれば、そのフォルダ(担当のペインには、pane.py open が付ける)
+  2. 環境変数 CLAUDE_PROJECT_DIR(hook には、Claude Code が付ける)か、なければ、いまのフォルダから上へたどって、
+     docs/00_前提/タスクボード.md があるフォルダ
+
+プロジェクトごとの値は、プロジェクトの .claude/00-pane.json に書く(なくてもよい。書き方は SKILL.md)。
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent
+CMD = "~/.claude/skills/00-pane/scripts"   # 文に書く、命令の場所
+DOC = "~/.claude/skills/00-pane/pane.md"   # 進め方の文書
+BOARD_REL = Path("docs/00_前提/タスクボード.md")
+HISTORY_REL = Path("docs/00_前提/タスクボード_経緯.md")
+FIRST_HEAD = "このペインは、タスクボードのカード"  # pane.py が渡す最初の指示の書き出し(hook が、利用者の発言と見分ける)
+
+
+def find_root():
+    v = os.environ.get("BOARD_ROOT")
+    if v:  # 担当のペインと、試し。ここと決めて、ほかは探さない
+        return Path(v)
+    start = Path(os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd()).resolve()
+    for p in (start, *start.parents):
+        if (p / BOARD_REL).exists():
+            return p
+    return start
+
+
+ROOT = find_root()
+BOARD = ROOT / BOARD_REL
+HISTORY = ROOT / HISTORY_REL
+# 状態の置き場。試しのときは、環境変数 HOOK_GATE_STATE で替える(本物の控えを汚さないため)
+STATE_DIR = Path(os.environ.get("HOOK_GATE_STATE") or ROOT / ".claude")
+CHECK_STATE = ROOT / ".claude" / "board-check.json"   # board-check.py の状態。card.py とのロックにも使う
+
+
+def config():
+    """プロジェクトの設定(.claude/00-pane.json)。なければ、読めなければ、空。"""
+    try:
+        d = json.loads((ROOT / ".claude" / "00-pane.json").read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def backlog_on():
+    """Backlog の API を使えるか(環境変数 BACKLOG_BASE_URL、BACKLOG_API_KEY)。"""
+    return bool(os.environ.get("BACKLOG_BASE_URL") and os.environ.get("BACKLOG_API_KEY"))
+
+
+PANE_FORMAT = "#{@board_card}\t#{pane_id}\t#{pane_current_command}\t#{pane_dead}\t#{@board_root}\t#{pane_current_path}"
+
+
+def pick_panes(text, root=None):
+    """tmux の一覧(PANE_FORMAT の行)から、このプロジェクトのカードのペインを選ぶ。[(カードの番号, ペインの番号, プログラム, 終わっているか)]。
+
+    どのプロジェクトのペインかは、ペインの印 @board_root(pane.py open が付ける)で見分ける。別のプロジェクトにも、
+    同じ番号のカードがあるため。@board_root のないペイン(印を付ける前の版が開いたもの)は、ペインのいまのフォルダが、
+    このプロジェクトの中なら、このプロジェクトのペインと数える。
+    """
+    root = os.path.realpath(str(root or ROOT))
+    out = []
+    for line in text.splitlines():
+        r = line.split("\t")
+        if len(r) != 6 or not r[0]:
+            continue
+        mark, cwd = r[4], os.path.realpath(r[5]) if r[5] else ""
+        mine = os.path.realpath(mark) == root if mark else (cwd == root or cwd.startswith(root + os.sep))
+        if mine:
+            out.append((r[0], r[1], r[2], r[3] == "1"))
+    return out
+
+
+def card_panes():
+    """このプロジェクトの、カードのペイン。tmux が使えなければ、空。"""
+    try:
+        r = subprocess.run(["tmux", "list-panes", "-a", "-F", PANE_FORMAT], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return []
+    return pick_panes(r.stdout) if r.returncode == 0 else []
+
+
+def open_cards():
+    """担当のペインが開いているカードの番号。試しのときは、環境変数 HOOK_GATE_PANES(「59,63」の形。空でもよい)で替える。"""
+    fake = os.environ.get("HOOK_GATE_PANES")
+    if fake is not None:
+        return {x.strip() for x in fake.split(",") if x.strip()}
+    return {p[0] for p in card_panes()}
+
+
+_LOCAL = []
+
+
+def local():
+    """プロジェクトだけの点検のモジュール(あれば)。なければ None。
+
+    既定の場所は、プロジェクトの scripts/pane_local.py。設定の "local" で替えられる。
+    どの関数を置けるかは、SKILL.md の「プロジェクトだけの点検」にある。
+    """
+    if _LOCAL:
+        return _LOCAL[0]
+    mod = None
+    try:
+        path = ROOT / str(config().get("local") or "scripts/pane_local.py")
+        if path.is_file():
+            if str(path.parent) not in sys.path:
+                sys.path.insert(0, str(path.parent))
+            spec = importlib.util.spec_from_file_location("pane_local", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+    except Exception as e:
+        print("00-pane: プロジェクトだけの点検を読み込めなかった: %s: %s" % (type(e).__name__, e), file=sys.stderr)
+        mod = None
+    _LOCAL.append(mod)
+    return mod
+
+
+def call_local(name, *args, default=None):
+    """プロジェクトだけの点検の関数を呼ぶ。関数がない、失敗したときは default を返す。"""
+    fn = getattr(local(), name, None) if local() else None
+    if not callable(fn):
+        return default
+    try:
+        got = fn(*args)
+    except Exception as e:
+        print("00-pane: プロジェクトだけの点検(%s)が失敗した: %s: %s" % (name, type(e).__name__, e), file=sys.stderr)
+        return default
+    return default if got is None else got

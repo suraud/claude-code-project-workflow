@@ -1,0 +1,1155 @@
+#!/usr/bin/env python3
+"""カードごとのペインの進め方の hook。プロジェクトの .claude/settings.json に登録して使う(登録のしかたは SKILL.md)。
+
+  pane_hook.py prompt    UserPromptSubmit。役割(メイン、担当のペイン)と決まり、タスクボードの直すところを渡す
+  pane_hook.py pretool   PreToolUse。道具の手前で止める
+  pane_hook.py posttool  PostToolUse。カードを書き換えた直後に、そのカードの全体と、直すところを渡す
+  pane_hook.py stop      Stop。返事を控える。担当のペインが、カードを更新せずに止まるのを、1 回だけ続けさせる
+  pane_hook.py focus <番号|none>   このセッションが進めるカードを決める(tmux の外で進めるとき)
+  pane_hook.py main <on|off>       このセッションを、メインにする・やめる(pane.py open が on を付ける)
+
+■ 点検の置き場所(新しい点検を足すときは、上から順に当てはめる)
+  1. スクリプトが自分でやる。Claude にやらせて、あとから見張らない
+     例: カードの「最後の動き」の時刻・経緯への移し・課題キー → card.py
+  2. 人に出すものと、壊すと戻せない書き方は、道具の手前で止める(PreToolUse)
+     例: 「最後の動き」を手で書く、タスクボードを Write で全体ごと書き直す、board-check.py の出力を絞る
+  3. 返事の書き方の決まりは、発言のとき(UserPromptSubmit)に渡すだけにする。破った返事は、控えて
+     (.claude/hook-pending.json)、次の発言のときに渡し、その回の返事の最初で直させる
+     例: 次の候補の出し忘れ、ほかのカードを候補にした、登録のあとの確かめ忘れ
+  4. 返事のあと(Stop)には、止めない。返事はもう画面に出ているので、止めると、直した話だけの短い報告がもう 1 回出る。
+     例外は 1 つ: 担当のペインが、作業をした回にカードを更新せずに止まろうとしたとき(1 回だけ続けさせる)
+  止めた・渡した跡は .claude/hook-log.jsonl に 1 行ずつ残す(どの点検が効いたか、読み違えたかを数えるため)。
+  試しは tests/test_pane.py。直したら、必ず通す。
+
+■ 見る点
+  1. この回に道具を使って作業したのに、最後の返事に「次の候補」も、質問・お願いもない
+     (サブエージェントの報告や裏の作業の知らせで始まった回の、400 字より短い返事は見ない)
+  2. カードの列と、済んでいない先頭の項目が食い違っている。「自分がやる・決める」の列なのに先頭が「待ち:」、
+     「相手の回答待ち」の列なのに先頭が「待ち:」でない
+  3. カードの「最後の動き」が、「課題の期限日」を確かめた時刻より新しい(投稿のあとに board-check.py を実行させる)。
+     「最後の動き」の時刻が、いまより先
+  4. カードの直し漏れ。項目・次にやること・最後の動きに出てくる課題キーが「課題」の行にない。
+     「期限」の行が過ぎている、または、済んでいない項目のいちばん近い期限より前
+  5. 利用者が「登録した」「押した」などと言った回なのに、board-check.py を実行していない(Backlog を使うときだけ)
+  6. いま進めているカードに、利用者が動ける項目が残っているのに、返事の「次の候補」に、ほかのカードの番号が出ている
+     - いま進めているカード: 担当のペインは、そのカード。メインは、持たない。どちらでもないセッションは、
+       `pane_hook.py focus <番号>` で明示したカードだけ。書き換えたカードからは、推しはからない
+       (メインがカードを 1 枚足しただけで、そのカードを進めていると読み違えるため)
+  7. 担当のペイン(環境変数 BOARD_CARD=番号)では、2〜4 と 6 を、そのカードだけにする。タスクボードの直すところは、
+     ペインが開いているカードの分を、そのペインにだけ渡す。メインには、ペインがないカードの分を渡す
+  8. 担当のペインは、作業をした回(Edit・Write を使った、または道具を 3 回以上使った)に、自分のカードを書き換えずに
+     止まろうとしたら、続けさせる。返事に「カードの更新: 不要(理由)」とあれば、止めない。
+     利用者が、いつペインを閉じてもよいようにするため。結果は .claude/board-cards.json の panes に残し、pane.py close が見る
+  9. タスクボード、経緯、CLAUDE.md、TODO.md、docs/00_前提/ の md を、Write で全体ごと書き直すのを止める。
+     Write は覚えている中身で全体を書き戻すので、別のセッションが書いた分を消すため。Edit は止めない
+  10. 担当のペインが、HTML を report-tab.py open で直接開こうとしたら、pane.py show に回す(カードの番号を入れるため)
+
+■ プロジェクトだけの点検
+  プロジェクトの scripts/pane_local.py(設定の local で替えられる)に、次の名前の関数を置くと、この hook が呼ぶ。
+  どれも、なくてよい。中から `import pane_hook` で、この hook の関数と状態の置き場を使える。
+    pretool_gates(data) -> 止める文か None      道具の手前(この hook の点検より先に見る)
+    posttool_notes(data) -> 渡す文              道具のあと
+    prompt_notes(data) -> 渡す文                発言のとき
+    reply_findings(data) -> 文の一覧            返事のあと(次の発言のときに渡す)
+    card_findings(番号, カード) -> 文の一覧      カードの直すところ(見る点 4 に足す)
+    mode_<名前>(data) -> 終了コード             `pane_hook.py <名前>` で呼ぶ、プロジェクトだけの入口
+    board_check_notes(only) -> 文の一覧          board-check.py の出力に足す注意
+"""
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
+
+CMD, BOARD = common.CMD, common.BOARD
+CFG = common.config()
+TAG = "【00-pane】"
+
+# 質問・お願い・待ちの言い回し。「番号で教えてください」「選んでください」と、待っているものを言って終える形も通す
+ASK = re.compile(r"次の候補|どれにしますか|どちらにしますか|どれを進めますか|どうしますか|よいでしょうか|よろしいでしょうか|よいですか|お願いします|ください|[??]\s*$|(?:ますか|ですか|でしょうか|ませんか)[。]?\s*$|待っています|待っている途中|(?:戻り|届き|終わり|出)次第|(?:戻った|届いた|終わった|出た)ら|待つ間|結果待ち|(?:を|の)待ちです|を待ちます", re.M)
+
+
+def _said(content):
+    """利用者の発言の文字。道具の結果だけの行は None。"""
+    if isinstance(content, str):
+        return content
+    if any(isinstance(b, dict) and b.get("type") == "text" for b in content or []):
+        return " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return None
+
+
+def _rows(path):
+    for line in open(path, encoding="utf-8"):
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+
+
+def last_turn(path):
+    """(最後の返事の文字, この回に道具を使ったか)。"""
+    text, used_tool = "", False
+    for e in _rows(path):
+        content = (e.get("message") or {}).get("content")
+        if e.get("type") == "user":
+            if _said(content) is not None:  # 利用者の発言で、回が切り替わる
+                text, used_tool = "", False
+        elif e.get("type") == "assistant" and isinstance(content, list):
+            for b in content:
+                if b.get("type") == "tool_use":
+                    used_tool = True
+                elif b.get("type") == "text" and b.get("text", "").strip():
+                    text = b["text"]
+    return text, used_tool
+
+
+def turn_start(path):
+    """この回が始まった時刻(最後の、利用者の発言の時刻)。秒。"""
+    from datetime import datetime
+    ts = None
+    for e in _rows(path):
+        if e.get("type") == "user" and e.get("timestamp") and _said((e.get("message") or {}).get("content")) is not None:
+            ts = e["timestamp"]
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def this_turn(path):
+    """(この回の利用者の発言, この回に実行した Bash のコマンドの一覧)。"""
+    said, cmds = "", []
+    for e in _rows(path):
+        content = (e.get("message") or {}).get("content")
+        if e.get("type") == "user":
+            t = _said(content)
+            if t is not None:
+                said, cmds = t, []
+        elif e.get("type") == "assistant" and isinstance(content, list):
+            for b in content:
+                if b.get("type") == "tool_use" and b.get("name") == "Bash":
+                    cmds.append((b.get("input") or {}).get("command") or "")
+    return said, cmds
+
+
+def turn_origin(path):
+    """この回を始めた発言の種類。human(利用者)、peer(サブエージェントの報告)、task-notification(裏の作業の知らせ)など。
+    Stop hook の差し戻しは、同じ回の続きなので数えない。"""
+    kind = "human"
+    for e in _rows(path):
+        if e.get("type") != "user":
+            continue
+        t = _said((e.get("message") or {}).get("content"))
+        if t is None or t.lstrip().startswith("Stop hook feedback"):
+            continue
+        kind = (e.get("origin") or {}).get("kind") or ("meta" if e.get("isMeta") else "human")
+    return kind
+
+
+def human_turn_start(path):
+    """この回が始まった時刻(秒)。Stop hook の差し戻しは同じ回の続きなので、数えない。"""
+    from datetime import datetime
+    ts = None
+    for e in _rows(path):
+        if e.get("type") != "user" or not e.get("timestamp"):
+            continue
+        t = _said((e.get("message") or {}).get("content"))
+        if t is None or t.lstrip().startswith("Stop hook feedback"):
+            continue
+        ts = e["timestamp"]
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() if ts else None
+
+
+def turn_work(path):
+    """(この回に使った道具の名前の一覧, この回の返事の文字の全部)。Stop hook の差し戻しは、同じ回の続きとして数える。"""
+    names, texts = [], []
+    for e in _rows(path):
+        content = (e.get("message") or {}).get("content")
+        if e.get("type") == "user":
+            t = content if isinstance(content, str) else " ".join(
+                b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+            if t.strip() and not t.lstrip().startswith("Stop hook feedback"):
+                names, texts = [], []
+        elif e.get("type") == "assistant" and isinstance(content, list):
+            for b in content:
+                if b.get("type") == "tool_use":
+                    names.append(b.get("name") or "")
+                elif b.get("type") == "text":
+                    texts.append(b.get("text") or "")
+    return names, "\n".join(texts)
+
+
+# ---- タスクボードの点検 ----
+
+def board_mismatch(board=None):
+    """列と、済んでいない先頭の項目が食い違うカードの一覧。"""
+    sec, card, seen, bad = None, None, set(), []
+    for line in Path(board or BOARD).read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            sec = line[3:].strip()
+        m = re.match(r"- #(\d+) ", line)
+        if m:
+            card = m.group(1)
+        m = re.match(r"\s+- \[ \] (.*)", line)
+        if m and card and card not in seen:
+            seen.add(card)
+            waiting = bool(re.match(r"\d+\.\s*(\[[^\]]*\]\s*)?待ち", m.group(1)))
+            if sec == "自分がやる・決める" and waiting:
+                bad.append(f"{card} 番は「自分がやる・決める」の列だが、済んでいない先頭の項目が「待ち:」。利用者が動ける項目があればそれを前に置き、なければ「相手の回答待ち」へ移す")
+            elif sec == "相手の回答待ち" and not waiting:
+                bad.append(f"{card} 番は「相手の回答待ち」の列だが、済んでいない先頭の項目が「待ち:」でない。利用者の番なら「自分がやる・決める」へ移し、待ちなら待ちの項目を前に置く")
+    return bad
+
+
+def board_stale(board=None):
+    """「最後の動き」が、「課題の期限日」を確かめた時刻より新しいカードの番号。"""
+    from datetime import datetime
+    card, checked, stale = None, {}, []
+    for line in Path(board or BOARD).read_text(encoding="utf-8").splitlines():
+        m = re.match(r"- #(\d+) ", line)
+        if m:
+            card = m.group(1)
+        m = re.search(r"課題の期限日:.*\((\d{2})/(\d{2}) (\d{2}):(\d{2}) に Backlog で確認\)", line)
+        if m and card:
+            checked[card] = tuple(int(x) for x in m.groups())
+        m = re.match(r"\s+- 最後の動き: (\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2})", line)
+        if m and card in checked:
+            y, mo, d, hh, mi = (int(x) for x in m.groups())
+            cm, cd, ch, cmi = checked[card]
+            cy = y - 1 if cm - mo > 6 else (y + 1 if mo - cm > 6 else y)
+            if datetime(y, mo, d, hh, mi) > datetime(cy, cm, cd, ch, cmi):
+                stale.append(card)
+    return stale
+
+
+def board_future(now=None, board=None):
+    """「最後の動き」の時刻が、いまより先のカード。[(番号, "HH:MM")]。
+
+    見込みの時刻を書くと、board-check.py を何度実行しても「最後の動きのあとに確かめていない」のままになる。
+    """
+    from datetime import datetime, timedelta
+    now = now or datetime.now()
+    card, out = None, []
+    for line in Path(board or BOARD).read_text(encoding="utf-8").splitlines():
+        m = re.match(r"- #(\d+) ", line)
+        if m:
+            card = m.group(1)
+        m = re.match(r"\s+- 最後の動き: (\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2})", line)
+        if m and card:
+            y, mo, d, hh, mi = (int(x) for x in m.groups())
+            try:
+                t = datetime(y, mo, d, hh, mi)
+            except ValueError:
+                continue
+            if t > now + timedelta(minutes=1):
+                out.append((card, f"{hh}:{mi:02d}"))
+    return out
+
+
+KEY_RE = re.compile(r"\b[A-Z][A-Z0-9_]*_[A-Z0-9_]*-\d+\b")
+# 項目の文の中の課題キーのうち、この言葉のすぐあとのものは、参照(前例・型など)なので「課題」の行に求めない
+REF_BEFORE = re.compile(r"(前例|参考|事例|型|見本|雛形|例)\s*[:：]?\s*$")
+# 項目の先頭の [ALL] のような、課題管理のプロジェクトの呼び名(設定の project_tags。{"ALL": "ALL_PROJ-"} の形)。
+# 「課題」の行に、そのプロジェクトの課題キーが 1 つもなければ漏れ
+PROJECT_TAG = {str(k): str(v) for k, v in (CFG.get("project_tags") or {}).items()} if isinstance(CFG.get("project_tags"), dict) else {}
+
+
+def board_cards(board=None):
+    """タスクボードのカードを読む。{番号: {keys, due, used, tails, projects, own_dues, wait_dues, place, items}}。"""
+    from datetime import date
+    cards, cur = {}, None
+    for line in Path(board or BOARD).read_text(encoding="utf-8").splitlines():
+        m = re.match(r"- #(\d+) ", line)
+        if m:
+            cur = cards.setdefault(m.group(1), {"keys": set(), "used": set(), "tails": set(), "projects": set(),
+                                                 "due": None, "own_dues": [], "wait_dues": [], "place": "", "items": []})
+            continue
+        if line.startswith("## "):
+            cur = None
+        if not cur:
+            continue
+        if line.startswith("  - 課題:"):
+            cur["keys"] |= set(KEY_RE.findall(line))
+        elif line.startswith("  - 期限:"):
+            m = re.search(r"(\d{4})-(\d{2})-(\d{2})", line)
+            cur["due"] = date(*map(int, m.groups())) if m else None
+        elif line.startswith("  - 次にやること:") or line.startswith("  - 最後の動き:"):
+            cur["used"] |= set(KEY_RE.findall(line))
+        elif line.startswith("  - 場所:"):
+            cur["place"] = line
+        m = re.match(r"\s+- \[([ x])\] (.*)", line)
+        if not m:
+            continue
+        done, body = m.group(1) == "x", m.group(2)
+        cur["items"].append(body)
+        if done:
+            continue
+        t = re.match(r"\d+\.\s*\[([^\]]*)\]", body)
+        if t:
+            cur["tails"] |= set(re.findall(r"\d+", t.group(1)))
+            if "起票" not in body:  # これから起票する課題は、まだキーがない
+                cur["projects"] |= {w for w in PROJECT_TAG if re.search(rf"\b{re.escape(w)}\b", t.group(1))}
+        for k in KEY_RE.finditer(body):
+            if not REF_BEFORE.search(body[max(0, k.start() - 8):k.start()]):
+                cur["used"].add(k.group(0))
+        d = re.search(r"\(期限: (\d{4})-(\d{2})-(\d{2})\)", body)
+        if d:
+            waiting = bool(re.match(r"\d+\.\s*(\[[^\]]*\]\s*)?待ち", body))
+            cur["wait_dues" if waiting else "own_dues"].append(date(*map(int, d.groups())))
+    return cards
+
+
+def board_keys_and_due(today=None, board=None):
+    """課題の行の漏れ、期限の行の過ぎと古さを見る。プロジェクトだけの点検(card_findings)があれば、続けて見る。
+
+    - 次にやること・最後の動き・済んでいない項目の文に出てくる課題キー(前例・型などの参照は除く)と、
+      項目の先頭の [番号]・[プロジェクトの呼び名] が、そのカードの「課題」の行にない(board-check.py は「課題」の行の課題しか見ない)。
+      「課題」の行がないカードは、見ない
+    - 「期限」の行の日が過ぎている。または、済んでいない自分の項目(なければ待ちの項目)のいちばん近い期限より前のまま。
+      期限のない項目が理由で今日にしているなら、その項目に (期限: 今日) を書く
+    """
+    from datetime import date
+    today = today or date.today()
+    bad = []
+    for no, c in board_cards(board).items():
+        tails = {k.rsplit("-", 1)[1] for k in c["keys"]}
+        miss = sorted({k for k in c["used"] if k not in c["keys"]} | {n for n in c["tails"] if n not in tails} |
+                      {f"[{w}] の課題" for w in c["projects"] if not any(k.startswith(PROJECT_TAG[w]) for k in c["keys"])})
+        if miss and c["keys"]:
+            bad.append(f"{no} 番: 項目・次にやること・最後の動きに出てくる {'、'.join(miss)} が、「課題」の行にない(board-check.py が返事を見ない)。「課題」の行に足す")
+        due = c["due"]
+        ref = min(c["own_dues"]) if c["own_dues"] else (min(c["wait_dues"]) if c["wait_dues"] else None)
+        if due and due < today:
+            bad.append(f"{no} 番: 「期限」の行({due})が過ぎている。いまの期限に直す")
+        elif due and ref and due < ref:
+            bad.append(f"{no} 番: 「期限」の行({due})が、済んでいない項目のいちばん近い期限({ref})より前のまま。直す。"
+                       "期限のない項目が理由なら、その項目に (期限: YYYY-MM-DD) を書く")
+        bad += [str(x) for x in common.call_local("card_findings", no, c, default=[])]
+    return bad
+
+
+REPORTED = re.compile(r"(登録|投稿|追加|送信)(した|しました)|押した|おした|押しました|送った|おくった|送りました")
+CARD_MOVE_CHECK = re.compile(r"card\.py\s+move\b(?![^\n]*--no-check)")
+
+
+def posted_without_check(path):
+    """利用者が課題管理に登録した(と言った)回なのに、board-check.py を実行していない。"""
+    said, cmds = this_turn(path)
+    said = re.sub(r"<[^>]+>.*?</[^>]+>", "", said, flags=re.S)  # 差し込まれた文(system-reminder など)は除く
+    if not REPORTED.search(said[:200]):
+        return False
+    # card.py move は、続けて board-check.py --force を実行する(--no-check を付けたときを除く)
+    return not any(re.search(r"board-check\.py(?!.*--ignore)", c, re.S) or CARD_MOVE_CHECK.search(c) for c in cmds)
+
+
+def other_sessions_cards(session, snap=None, hours=3):
+    """別のセッションが、この数時間のうちに最後に書き換えたカードの番号。
+
+    そのカードの不備は、書き換えているセッションの hook が見る。こちらでは渡さない
+    (別のセッションがカードを作っている途中に、このセッションが直そうとするため)。
+    """
+    import time
+    if not session:
+        return set()
+    p = Path(snap) if snap else SNAP
+    try:
+        touched = json.loads(p.read_text(encoding="utf-8")).get("touched") or {}
+    except Exception:
+        return set()
+    return {no for no, v in touched.items()
+            if isinstance(v, dict) and v.get("s") and v["s"] != session and time.time() - v.get("t", 0) < hours * 3600}
+
+
+def pane_card():
+    """このセッションが、カードの担当のペインなら、そのカードの番号。
+
+    メインのセッションが pane.py で開いたペインは、環境変数 BOARD_CARD=番号 を持つ。hook は claude の環境を引き継ぐ。
+    """
+    return (os.environ.get("BOARD_CARD") or "").strip().lstrip("#") or None
+
+
+def open_pane_cards():
+    """このプロジェクトで、担当のペインが開いているカードの番号(tmux のペインの印)。tmux が使えなければ、空。
+
+    試しのときは、環境変数 HOOK_GATE_PANES(「59,63」の形。空でもよい)で替える。
+    """
+    return common.open_cards()
+
+
+def board_findings(session=None):
+    """タスクボードの直すところ(見る点 2〜4)。別のセッションが書き換えているカードは除く。
+
+    発言のとき(prompt)と、カードを書き換えた直後(posttool)に出す。返事を書く前に直させるため。
+    """
+    out = []
+    pc = pane_card()
+    # 担当のペインは、自分のカードだけを見る。メイン(と、どちらでもないセッション)は、ペインが開いているカードと、
+    # 別のセッションが書き換えているカードを除く(ペインが開いているカードは、そのペインが直す)
+    theirs = set() if pc else other_sessions_cards(session) | open_pane_cards()
+    keep = (lambda no: no == pc) if pc else (lambda no: no not in theirs)
+    lead = lambda x: (re.match(r"(\d+) 番", x) or [None, None])[1]
+    try:
+        bad = [x for x in board_mismatch() if keep(lead(x))]
+    except Exception:
+        bad = []
+    if bad:
+        out.append("タスクボードの列が、項目と食い違っている。直してから終える。\n- " + "\n- ".join(bad))
+    try:
+        kd = [x for x in board_keys_and_due() if keep(lead(x))]
+    except Exception:
+        kd = []
+    if kd:
+        out.append("タスクボードのカードに、直すところがある。\n- " + "\n- ".join(kd))
+    try:
+        future = [f for f in board_future() if keep(f[0])]
+    except Exception:
+        future = []
+    if future:
+        from datetime import datetime
+        out.append("カードの「最後の動き」の時刻が、いまの時刻(" + datetime.now().strftime("%H:%M") + ")より先になっている。"
+                   "見込みの時刻を書かず、`date` で確かめた実際の時刻に直す(経緯と記録に同じ時刻を書いていたら、そこも)。\n- "
+                   + "\n- ".join(f"カード {no} 番: {t}" for no, t in future))
+    try:
+        stale = [no for no in board_stale() if no not in {f[0] for f in future} and keep(no)]
+    except Exception:
+        stale = []
+    if stale:
+        out.append("カード " + "・".join(stale) + f" 番は、最後の動きのあとに Backlog を確かめていない。`{CMD}/board-check.py --force` を実行し、"
+                   "注意(担当者・期限日とカードのずれ)が出たら、カードを直してから終える。")
+    return out
+
+
+# ---- 道具の手前(PreToolUse) ----
+
+RAW_OPEN = re.compile(r"report-tab\.py\s+open")
+LAST_MOVE = re.compile(r"最後の動き:[^\n]*")
+BOARD_WRITE = re.compile(r"open\([^)]*['\"]w|\.write\(|write_text|sed\s+-i|>\s*\S*タスクボード\.md")
+BOARD_FILES = ("タスクボード.md", "タスクボード_経緯.md")
+SHARED_FILES = ("CLAUDE.md", "TODO.md")
+# board-check.py を実行して、出力を絞る形(grep や sed でファイルを読むのは、止めない)
+CHECK_PIPED = re.compile(r"^\s*(?:\w+=\S*\s+)*(?:python3?\s+)?\S*board-check\.py\b[^|>]*[|>]")
+
+
+def show_gate(data):
+    """担当のペインが、HTML を report-tab.py open で直接開こうとしたら、pane.py show に回す。
+
+    pane.py show が、題名と本文の先頭にカードの番号を入れてから開く。複数のペインが一度に HTML を開くと、
+    利用者が、どのカードの資料かを見分けられないため。
+    """
+    no = pane_card()
+    if not no or (data.get("tool_name") or "") != "Bash":
+        return None
+    if not RAW_OPEN.search(str((data.get("tool_input") or {}).get("command") or "")):
+        return None
+    return (f"{TAG}担当のペインでは、利用者に見せる HTML を `{CMD}/pane.py show <ファイル>` で開く"
+            f"(`report-tab.py open` の代わり。題名と本文の先頭に「カード {no} 番」と入れてから、同じ report-tab.py で開く。"
+            f"複数のペインが HTML を開くと、どのカードの資料かが分からなくなるため)。閉じるのは、いままでどおり `report-tab.py close`。")
+
+
+def last_move_gate(data):
+    """タスクボードの「最後の動き」を、手で書き換えるのを止める。card.py に書かせる(時刻をスクリプトが入れるため)。
+
+    新しいカードを作るとき(「- #番号」の行と一緒に書く)は、止めない。
+    """
+    name = data.get("tool_name") or ""
+    inp = data.get("tool_input") or {}
+    how = (f"{TAG}タスクボードの「最後の動き」は、手で書かない。"
+           f"`{CMD}/card.py move <番号> '<動きを 1〜2 文で>' [--note '<経緯に残す細部>']` を使う。"
+           "時刻はスクリプトが入れ、前の動きを経緯のファイルへ移し、文に出てくる課題キーを「課題」の行に足す。"
+           "ほかの行(次にやること、期限、項目)は、いままでどおり書き換えてよい。")
+    if name == "Edit":
+        new = str(inp.get("new_string") or "")
+        old = str(inp.get("old_string") or "")
+        if str(inp.get("file_path") or "").endswith("タスクボード.md") and "最後の動き:" in new \
+                and not re.search(r"^- #\d+ ", new, re.M) and LAST_MOVE.findall(new) != LAST_MOVE.findall(old):
+            return how
+    elif name == "Write":
+        f = Path(str(inp.get("file_path") or ""))
+        if f.name == "タスクボード.md" and f.exists():
+            was = set(LAST_MOVE.findall(f.read_text(encoding="utf-8")))
+            if any(x not in was for x in LAST_MOVE.findall(str(inp.get("content") or ""))):
+                return how
+    elif name == "Bash":
+        cmd = str(inp.get("command") or "")
+        if "タスクボード.md" in cmd and "最後の動き" in cmd and "card.py" not in cmd and BOARD_WRITE.search(cmd) \
+                and not re.search(r"- #\d+ 【", cmd):
+            return how
+    return None
+
+
+def board_write_gate(data):
+    """タスクボードと経緯を、Write で全体ごと書き直すのを止める。
+
+    Write は、このセッションが覚えている中身で全体を書き戻す。カードごとにペインを分けて進めると、
+    読んだあとに別のセッションが書いた分を消す。Edit は、いまの中身の一部だけを置き換えるので、止めない。
+    ファイルを新しく作る Write は通す。
+    """
+    if (data.get("tool_name") or "") != "Write":
+        return None
+    f = Path(str((data.get("tool_input") or {}).get("file_path") or ""))
+    if f.name in BOARD_FILES and f.exists():
+        return (TAG + f.name + " は、Write で全体を書き直さない。ほかのセッション(カードごとのペイン)が書いた分を消すため。"
+                f"直すところだけを Edit で置き換える。「最後の動き」は `{CMD}/card.py move <番号> '<動き>'` で書く。"
+                f"カードを別の列へ移すのは `{CMD}/card.py to <番号> <やる|待ち|手が空いたら>`。")
+    # どのセッションも書き足す、決まりと記録(CLAUDE.md、TODO.md、docs/00_前提/ の md)も同じ
+    if f.exists() and (f.name in SHARED_FILES or (f.suffix == ".md" and f.parent.name == "00_前提")):
+        return (TAG + f.name + " は、Write で全体を書き直さない。どのセッションも書き足すファイルで、ほかのセッションが書いた分を消すため。"
+                "直すところだけを Edit で置き換える。")
+    return None
+
+
+def local_gate(data):
+    """プロジェクトだけの、道具の手前の点検。"""
+    why = common.call_local("pretool_gates", data)
+    return str(why) if why else None
+
+
+def _deny(why):
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why[:6000],
+    }}, ensure_ascii=False))
+    return 0
+
+
+def pretool(data):
+    """道具の手前で止める(置き場所 2)。"""
+    for gate in (local_gate, board_write_gate, last_move_gate, show_gate):
+        try:
+            why = gate(data)
+        except Exception:
+            why = None
+        if why:
+            log("PreToolUse", gate.__name__, why[:200], data.get("session_id"))
+            return _deny(why)
+    if (data.get("tool_name") or "Bash") != "Bash":
+        return 0
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    cmd = re.sub(r"\d?>&\d", "", cmd)  # 2>&1 は絞らないので通す
+    for part in re.split(r"(?:&&|;|\n)", cmd):
+        if CHECK_PIPED.search(part):
+            return _deny(f"{TAG}board-check.py の出力を、パイプやリダイレクトで絞らない。一度出したコメントは次から出ないので、"
+                         f"絞ると見落とす。`{CMD}/board-check.py --force` だけで実行し、出力を全部読む。")
+    return 0
+
+
+# ---- 道具のあと(PostToolUse) ----
+
+def board_note(data):
+    """タスクボードのカードを書き換えたら、そのカードの全体(見出しの行と、済んでいない項目)を出す。
+
+    狙った 1〜2 行だけを書き換えて、期限・課題・相手・場所の行が古いままになるのを、書き換えたその場で
+    読み直させるため。「課題の期限日」の行は board-check.py が毎回書き直すので、比べない。
+    """
+    import hashlib
+    import time
+    board, snap = BOARD, SNAP
+    mtime = board.stat().st_mtime
+    old = json.loads(snap.read_text(encoding="utf-8")) if snap.exists() else None
+    if old and old.get("mtime") == mtime:
+        return ""
+    cards, cur = {}, None
+    for line in board.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"- #(\d+) ", line)
+        if m:
+            cur = cards.setdefault(m.group(1), {"title": line, "lines": [], "show": [], "done": 0})
+            continue
+        if line.startswith("## "):
+            cur = None
+        if not cur or line.startswith("  - 課題の期限日:"):
+            continue
+        cur["lines"].append(line)
+        if re.match(r"\s+- \[x\]", line):
+            cur["done"] += 1
+        elif line.strip():
+            cur["show"].append(line if len(line) <= 170 else line[:170] + "…")
+    hashes = {no: hashlib.sha256((c["title"] + "\n".join(c["lines"])).encode("utf-8")).hexdigest()[:16] for no, c in cards.items()}
+    changed = [no for no in cards if old and old.get("hash", {}).get(no) != hashes[no]]
+    # 書き換えたカードと時刻を残す(担当のペインが、この回にカードを更新したかを見るため)
+    touched = {no: t for no, t in ((old or {}).get("touched") or {}).items() if no in cards}
+    touched.update({no: {"t": time.time(), "s": (data or {}).get("session_id")} for no in changed})
+    snap.parent.mkdir(exist_ok=True)
+    # ほかの値(focus など)は残す。別のセッションの控えを消さないため
+    keep = dict(json.loads(snap.read_text(encoding="utf-8"))) if snap.exists() else {}
+    keep.update({"mtime": mtime, "hash": hashes, "touched": touched})
+    snap.write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
+    if not old:
+        return ""
+    findings = board_findings((data or {}).get("session_id"))
+    if not changed and not findings:
+        return ""
+    out = []
+    if changed:
+        out.append(f"{TAG}タスクボードの、いま書き換えたカードの全体。期限・次にやること・相手・課題・場所・最後の動きと、"
+                   "済んでいない項目が、いまの状態と合っているかを、ここで読み直す(合っていなければ、この場で直す)。")
+    for no in changed[:3]:
+        c = cards[no]
+        out += ["", c["title"]] + c["show"] + [f"  (済みの項目 {c['done']} 件は省略)"]
+    if len(changed) > 3:
+        out.append(f"(ほかに {len(changed) - 3} 枚: {'・'.join(changed[3:])} 番)")
+    if findings:
+        out += ["", "【00-pane: タスクボードに、直すところがある】利用者への報告を書く前に、いま直す"
+                    "(報告のあとに渡すと、報告が 2 回になる)。"] + findings
+    try:
+        sid = (data or {}).get("session_id")
+        if changed and not pane_card() and not is_main(sid) and not saved_focus(sid):
+            out += ["", f"{TAG}このセッションは、担当のペインでもメインでもない。カードの作業は、メインのセッションで番号を言い、"
+                        "担当のペインで進める(1 ペイン 1 カード)。全体の更新(セッションの最初の点検など)なら、このままでよい。"
+                        f"tmux の外などで、このセッションで進めるなら `{CMD}/pane_hook.py focus <番号>`。"]
+    except Exception:
+        pass
+    return "\n".join(out)[:6000]
+
+
+def local_note(data):
+    return str(common.call_local("posttool_notes", data, default="") or "")
+
+
+def posttool(data):
+    """PostToolUse(Bash・Edit・Write)。ボードの分と、プロジェクトだけの分を、まとめて 1 回で出す。"""
+    notes = []
+    for f in (board_note, local_note):
+        try:
+            n = f(data)
+        except Exception:
+            n = ""
+        if n:
+            notes.append(n)
+    if notes:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n\n".join(notes)[:8000]}},
+                         ensure_ascii=False))
+    return 0
+
+
+# ---- 状態 ----
+
+NONE_LEFT = re.compile(r"(次の)?候補が(なくな[っり]|ない|ありません|残っていません)|候補はな(い|くな)")
+# 次の候補に出てくるカードの番号。「カード 19 番」「19 番 項目 13」「19 番の項目」、表のセルの「| 19 番 |」。
+# 「1 番を推します」(候補の番号)は拾わない
+CARD_NO = re.compile(r"カード(?:の)?\s*(\d+)\s*番|(\d+)\s*番(?:の)?\s*項目|\|\s*(\d+)\s*番\s*[|項]")
+STATE_DIR = common.STATE_DIR
+SNAP = STATE_DIR / "board-cards.json"        # カードごとの印、書き換えた時刻、いま進めているカード、メインの印、ペインの止まり方
+HOOK_STATE = STATE_DIR / "hook-state.json"   # プロジェクトだけの点検が使う控え(セッションごとの控えなど)
+PENDING = STATE_DIR / "hook-pending.json"    # 返事のあとに見つけた点(次の発言のときに渡す)
+LOG = STATE_DIR / "hook-log.jsonl"           # hook が止めた・渡した跡
+PANE_LOG = STATE_DIR / "pane-log"            # 担当のペインのやり取りの控え(カードごと。メインが `pane.py review` で読む)
+PANE_TEXT_MAX = 8000                         # 1 つの発言・返事を控える長さ(字)
+REVIEW_MIN = 4                               # メインに見回りを知らせる、読んでいない行の数(2 往復ぶん)
+FIRST_HEAD = common.FIRST_HEAD
+USER, PANE = "利用者", "ペイン"               # 控えに書く、発言した側の名前
+FOCUS_HOURS = 4                              # focus の命令で決めたカードを、セッションをまたいで持ち越さないための長さ
+
+
+def log(event, kind, detail, session=None):
+    """hook が止めた・渡した跡を 1 行で残す(どの点検が効いたか、読み違えたかを、あとで数えるため)。"""
+    from datetime import datetime
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": datetime.now().isoformat(timespec="seconds"), "session": (session or "")[:8],
+                                "event": event, "kind": kind, "detail": str(detail)[:300]}, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def pane_say(who, text, session=None, no=None):
+    """担当のペインのやり取りを、カードごとの控えに 1 行足す(who は USER か PANE)。"""
+    from datetime import datetime
+    no = no or pane_card()
+    text = (text or "").strip()
+    if not no or not text:
+        return
+    PANE_LOG.mkdir(parents=True, exist_ok=True)
+    row = {"t": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "who": who, "session": (session or "")[:8],
+           "text": text[:PANE_TEXT_MAX]}
+    with open(PANE_LOG / f"{no}.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def pane_unread(log_dir=None):
+    """カードごとの、見回りでまだ読んでいない行の数({番号: 件数})。読んだ行の数は seen.json(pane.py review が書く)。"""
+    d = Path(log_dir or PANE_LOG)
+    try:
+        seen = json.loads((d / "seen.json").read_text(encoding="utf-8"))
+    except Exception:
+        seen = {}
+    out = {}
+    for f in sorted(d.glob("*.jsonl")):
+        n = sum(1 for l in open(f, encoding="utf-8") if l.strip()) - int(seen.get(f.stem, 0))
+        if n > 0:
+            out[f.stem] = n
+    return out
+
+
+def save_pending(session, reasons, path=None):
+    """返事のあとに見つけた点を控える。次の発言のときに、prompt が渡す。見つからなければ、前の控えを消す。"""
+    import time
+    p = Path(path or PENDING)
+    d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    if reasons:
+        d[session or ""] = {"t": time.time(), "reasons": reasons}
+    else:
+        d.pop(session or "", None)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def take_pending(session, path=None):
+    """控えた点を取り出して、消す。"""
+    p = Path(path or PENDING)
+    if not p.exists():
+        return []
+    d = json.loads(p.read_text(encoding="utf-8"))
+    got = d.pop(session or "", None)
+    if got is not None:
+        p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    return (got or {}).get("reasons") or []
+
+
+# ---- いま進めているカード、メインの印 ----
+
+def open_items(no, board=None):
+    """カードの、済んでいない項目の文(「待ち:」も含む)。"""
+    out, cur = [], None
+    for line in Path(board or BOARD).read_text(encoding="utf-8").splitlines():
+        m = re.match(r"- #(\d+) ", line)
+        if m:
+            cur = m.group(1)
+            continue
+        if line.startswith("## "):
+            cur = None
+        m = re.match(r"\s+- \[ \] (.*)", line)
+        if cur == no and m:
+            out.append(m.group(1))
+    return out
+
+
+def my_items(no, board=None):
+    """済んでいない項目のうち、利用者が動けるもの(「待ち:」でないもの)。"""
+    return [t for t in open_items(no, board) if not re.match(r"(\d+\.\s*)?(\[[^\]]*\]\s*)?待ち[::]", t)]
+
+
+def _snap(snap=None):
+    snap = Path(snap or SNAP)
+    return json.loads(snap.read_text(encoding="utf-8")) if snap.exists() else {}
+
+
+def _write(d, snap=None):
+    p = Path(snap or SNAP)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def _focus_map(d):
+    """控えの focus を {セッション: 控え} の形で返す。古い形(1 つだけ)は、この形に直す。
+
+    セッションごとに持つ(別のセッションが、このセッションの「いま進めているカード」を上書きしないため)。
+    セッションが分からない控えは、"" の下に置く。
+    """
+    f = d.get("focus") or {}
+    if "no" in f:
+        f = {f.get("session") or "": f}
+    return f
+
+
+def _save_focus(focus, snap=None, session=None):
+    d = _snap(snap)
+    m = _focus_map(d)
+    if focus:
+        m[session or ""] = focus
+    else:
+        m.pop(session or "", None)
+    if m:
+        d["focus"] = m
+    else:
+        d.pop("focus", None)
+    _write(d, snap)
+
+
+def is_main(session, snap=None):
+    """このセッションが、メイン(タスクボードを見て、カードごとのペインを開く側)か。"""
+    try:
+        return bool(session) and (_snap(snap).get("main") or {}).get("session") == session
+    except Exception:
+        return False
+
+
+def set_main(arg):
+    """`pane_hook.py main on`(このセッションをメインにする)、`main off`(やめる)。メインは 1 つだけ(あとから付けたほう)。"""
+    import time
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    d = _snap()
+    if arg == "off":
+        if (d.get("main") or {}).get("session") in (sid, None) or not sid:
+            d.pop("main", None)
+            _write(d)
+        print("このセッションは、メインではない(「いま進めているカード」を、また持てる)")
+        return 0
+    if pane_card():
+        print(f"このペインは、カード {pane_card()} 番の担当。メインにはしない")
+        return 1
+    if not sid:
+        print("セッションの ID が分からないので、メインの印を付けられない")
+        return 1
+    d["main"] = {"session": sid, "t": time.time()}
+    _write(d)
+    _save_focus(None, None, sid)
+    print("このセッションを、メインにした(「いま進めているカード」を持たない。カードの作業は、担当のペインがやる)")
+    return 0
+
+
+def saved_focus(session=None, snap=None, board=None):
+    """控えにある、いま進めているカード。別のセッションのもの、古いもの、項目が残っていないものは返さない。"""
+    import time
+    if is_main(session, snap):  # メインは、進めるカードを持たない
+        return None
+    if pane_card() and snap is None:  # 担当のペインは、いつもそのカード
+        return pane_card() if open_items(pane_card(), board) else None
+    m = _focus_map(_snap(snap))
+    fresh = lambda x: bool(x) and time.time() - x.get("t", 0) <= FOCUS_HOURS * 3600
+    if session:
+        f, g = m.get(session) or {}, m.get("") or {}
+        if fresh(g) and g.get("t", 0) > f.get("t", 0):
+            f = g  # セッションが分からないまま命令で決めたもの(新しいほう)
+    else:
+        f = max(m.values(), key=lambda x: x.get("t", 0), default={})
+        if not f.get("session") and not fresh(f):
+            f = {}
+    no = f.get("no")
+    return no if no and open_items(no, board) else None
+
+
+def focus_card(start, session=None, snap=None, board=None):
+    """いま進めているカードを決めて、控えに残す(見る点 6)。
+
+    担当のペインは、そのカード。メインは、持たない。どちらでもないセッションは、`pane_hook.py focus N` で
+    明示したカードだけ(前の回から引き継ぐ)。この回に書き換えたカードからは、推しはからない。
+    """
+    if (pane_card() and snap is None) or is_main(session, snap):
+        return saved_focus(session, snap, board)
+    m = _focus_map(_snap(snap))
+    own, free = (m.get(session) or {}) if session else {}, m.get("") or {}
+    if session and free.get("no") and free.get("t", 0) > own.get("t", 0):
+        free["session"] = session  # セッションが分からないまま命令で決めたものを、このセッションのものにする
+        _save_focus(None, snap, None)
+        _save_focus(free, snap, session)
+    return saved_focus(session, snap, board)
+
+
+# 担当のペインが、ほかのカードや仕組みへの気づきをメインに伝える段落(「メインへ: …」)。空の行まで。
+# ここに出るカードの番号は、次の候補ではない
+TO_MAIN = re.compile(r"^[^\n]*メインへ[^\n]*(?:\n(?!\s*\n)[^\n]*)*", re.M)
+
+
+def other_card_candidates(text, focus, board=None):
+    """見る点 6。次の候補に出た、いま進めているカード以外のカード。当たらなければ空。"""
+    if not text or not focus:
+        return []
+    i = text.find("次の候補")
+    if i < 0 or NONE_LEFT.search(text) or not my_items(focus, board):
+        return []
+    found = {n for m in CARD_NO.findall(TO_MAIN.sub("", text[i:])) for n in m if n}
+    return sorted(found - {focus}, key=int)
+
+
+def focus_note(no, board=None):
+    """いま進めているカードの、済んでいない項目(差し込む文に使う)。"""
+    items = open_items(no, board)
+    lines = [f"- {t if len(t) <= 110 else t[:110] + '…'}" for t in items[:10]]
+    if len(items) > 10:
+        lines.append(f"- (ほかに {len(items) - 10} 件)")
+    return f"カード {no} 番の済んでいない項目:\n" + "\n".join(lines)
+
+
+def set_focus(arg):
+    """`pane_hook.py focus N`(N 番を、いま進めているカードにする)、`focus none`(なしにする)。"""
+    import time
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if pane_card():
+        print(f"このペインは、カード {pane_card()} 番の担当。進めるカードは替えない(ほかのカードは、メインのセッションが別のペインを開く)")
+        return 1
+    if is_main(sid) and arg not in ("none", "なし"):
+        print(f"このセッションはメインで、進めるカードを持たない。カードは `{CMD}/pane.py open <番号>` でペインを開いて進める"
+              f"(メインで進めるなら、先に `{CMD}/pane_hook.py main off`)")
+        return 1
+    if arg in ("none", "なし"):
+        _save_focus(None, None, sid)
+        print("いま進めているカード: なし")
+        return 0
+    no = arg.lstrip("#")
+    if not open_items(no):
+        print(f"カード {no} 番がないか、済んでいない項目がない")
+        return 1
+    _save_focus({"no": no, "t": time.time(), "session": sid, "manual": True}, None, sid)
+    print(f"いま進めているカード: {no} 番\n" + focus_note(no))
+    return 0
+
+
+# ---- 発言のとき(UserPromptSubmit) ----
+
+def _extra(key):
+    """役割の文に足す、プロジェクトの設定の文(main_note、pane_note)。"""
+    v = str(CFG.get(key) or "").strip()
+    return v if not v else " " + v
+
+
+def prompt(data):
+    """発言のたびに、役割(メイン、担当のペイン)と、いま進めているカードの済んでいない項目を差し込む。
+
+    返事のあとの点検は、返事を書いたあとにしか効かないので、書く前に、候補の出どころを目の前に置く。
+    """
+    sid = data.get("session_id")
+    said = re.sub(r"<[^>]+>.*?</[^>]+>", "", data.get("prompt") or "", flags=re.S)
+    try:
+        # 裏の作業の知らせ(task-notification)と、pane.py が渡した最初の指示は、利用者の発言ではないので、控えない
+        if not (data.get("prompt") or "").lstrip().startswith(("<task-notification", FIRST_HEAD)):
+            pane_say(USER, re.sub(r"</?[A-Za-z][\w-]*[^>]*>", "", said), sid)  # 担当のペインだけ。メインが見回りで読む
+    except Exception:
+        pass
+    pre = ""
+    if common.backlog_on() and REPORTED.search(said[:200]) and not is_main(sid):
+        # 見る点 5 を、書く前に知らせる(報告のあとに渡すと、報告が 2 回になるため)
+        pre = ("【00-pane: 利用者が Backlog に登録した回】報告を書く前に、次の順で済ませる。"
+               "(1) 登録された中身を API で確かめる (2) カードを直す(列と、項目の並びも)"
+               f" (3) `{CMD}/board-check.py --force` を実行して出力を全部読む。報告は、そのあとに 1 回だけ書く。\n")
+    try:
+        pending = board_findings(sid)
+    except Exception:
+        pending = []
+    if pending:
+        log("UserPromptSubmit", "board", " / ".join(pending), sid)
+        pre += ("【00-pane: タスクボードに、直すところがある】利用者への返事を書く前に、いま直す。\n"
+                + "\n".join(pending) + "\n")
+    try:
+        left = take_pending(sid)
+    except Exception:
+        left = []
+    if left:
+        log("UserPromptSubmit", "deferred", " / ".join(left), sid)
+        pre += ("【00-pane: 前の返事と作業に、次の点があった】この回の返事の最初で直す(利用者の発言への答えより先に、短く)。"
+                "hook の読み違いなら、何もしない(読み違いのことは、返事に書かない)。\n- " + "\n- ".join(left) + "\n")
+    more = str(common.call_local("prompt_notes", data, default="") or "").strip()
+    if more:
+        pre += more + "\n"
+    no = saved_focus(sid)
+    pc = pane_card()
+    if pc:
+        left_items = my_items(pc)
+        msg = pre + (f"【00-pane: このペインは、カード {pc} 番の担当】進めるのは、このカードの項目だけ(次の候補も、このカードから。項目の番号を添える)。"
+               "ほかのカードは書き換えず、候補にもしない(気づいたことは、利用者への報告に、「メインへ:」で始まる 1 行で書く。直すのはメインのセッション)。"
+               "人に出す・環境を変える・課題管理などに入力する手前で止まり、案を見せる。"
+               "仕事の中身の決まり(承認の要否、文面など)を足すときは、文・理由・根拠を利用者に見せ、了承のあとに、このペインが Edit で書く。"
+               "見せる前に、経緯を知らないサブエージェントに、決まりの文といまの CLAUDE.md だけを渡して(自分の結論は渡さない)、"
+               "いつまで・どの範囲で成り立つか、いまの決まりと食い違わないか、1 件から広げすぎていないか、誤った行動を許す場面はないかを探させる。"
+               "ペイン・タスクボード・hook の仕組み(00-pane の skill、プロジェクトの hook の設定とプロジェクトだけの点検)は直さず、"
+               "報告に、「メインへ:」で始まる 1 行で書く(直すのはメイン)。"
+               "作業をした回は、報告を書く前に、このペインだけが知っていること(調べた結果、決めた理由、次にやること)を、カードと経緯に書く"
+               f"(`{CMD}/card.py move {pc} '<動き>' --note '<細部>'`。項目と「次にやること」は Edit)。"
+               "このペインは、いつ閉じられてもよいようにする(止まるときに hook が確かめる)。書くことがない回は、報告に「カードの更新: 不要(理由)」と 1 行書く。"
+               f"進められる項目がなくなったら、「このペインは閉じてよい。続きは、メインで {pc} 番を進めると言う」と報告する(このペインに戻るように言わない)。"
+               + ("" if left_items else "このカードには、利用者が動ける項目が残っていない。そう報告して止まる(ほかのカードには移らない)。")
+               + _extra("pane_note") + "\n" + focus_note(pc))
+    elif is_main(sid):
+        try:
+            unread = pane_unread()
+        except Exception:
+            unread = {}
+        if sum(unread.values()) >= REVIEW_MIN:
+            pre += ("【00-pane: 担当のペインに、まだ読んでいないやり取りがある("
+                    + "、".join(f"カード {n} 番 {c} 件" for n, c in sorted(unread.items(), key=lambda x: int(x[0]) if x[0].isdigit() else 0))
+                    + f")】この回の返事を書く前に、`{CMD}/pane.py review` で読む(見る点と、見つけた点の扱いは、出力の終わりに出る)。"
+                    "改善点があれば、利用者の発言に答えたあとに、数行で書く。なければ、見回りのことは返事に書かない。\n")
+        msg = pre + ("【00-pane: このセッションはメイン(タスクボードを見て、カードごとのペインを開く側)】カードの作業はしない。"
+               "次の候補は、タスクボードの更新、ペインを開く・見る・閉じる、プロジェクトだけの点検の手直し、メインだけの仕事(未対応の依頼、点検など)から出す。"
+               f"開くペインの案は、`{CMD}/board-check.py` の出力の終わりの「今日の案」(期限が明日までのカード)から、上から順に出す。"
+               "同じ出力の「今日・明日の会議」に出た会議は、次の候補に必ず入れる(その回の資料がなければ、作るかを聞く)。"
+               "ペインが開いているカードは、メインは直さない(動きは利用者に伝える。直すのは、そのペイン)。"
+               f"ペインを開く前に、どのカードを開くかを利用者に確かめる。ペインの状況を聞かれたら `{CMD}/pane.py review`"
+               "(やり取りの読んでいない分、hook が渡した点、カードの最後の動き、いまの画面が出る)。" + _extra("main_note"))
+    elif not no:
+        msg = pre
+    elif not my_items(no):
+        # 残りが「待ち:」だけ。利用者が動ける項目がないので、別のカードを候補にさせる
+        msg = pre + (f"【00-pane: カード {no} 番には、利用者が動ける項目が残っていない(残りは「待ち:」だけ)】"
+               f"「カード {no} 番の中に次の候補がなくなった」と先に書いてから、次に移るカードを候補にする(推すものを先頭に)。\n" + focus_note(no))
+    else:
+        msg = pre + (f"【00-pane: いま進めているカードは {no} 番】次の候補は、このカードの項目から出す(項目の番号を添える)。"
+               f"ほかのカードは、候補にも、ついでの知らせにも出さない。このカードに、いま進められる項目がないときだけ、"
+               f"「カード {no} 番の中に次の候補がなくなった」と先に書いてから、移るカードを候補にする。"
+               f"利用者が別のカードを選んだら `{CMD}/pane_hook.py focus <番号>` を実行する。\n" + focus_note(no))
+    if msg.strip():
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": msg.strip()}}, ensure_ascii=False))
+    return 0
+
+
+# ---- 返事のあと(Stop) ----
+
+def focus_msg(no, others):
+    return (f"いま進めているのはカード {no} 番なのに、次の候補に、ほかのカード({'・'.join(others)} 番)が出ていた。"
+            f"次の候補は {no} 番の項目だけにする(項目の番号を添える。ほかのカードは「ついで」でも出さない)。"
+            f"{no} 番に、いま進められる項目がないなら、「カード {no} 番の中に次の候補がなくなった」と先に書いてから、移るカードを候補にする。"
+            f"利用者が別のカードを選んでいたなら、`{CMD}/pane_hook.py focus <番号>` を実行する。")
+
+
+NO_NEXT = ("作業をしたのに、返事に、次の候補も、利用者への質問・お願いもなかった。次の候補を並べる(推すものを先頭に)。"
+           "待っているものがあるなら、何を待っているかを言う。")
+NO_CARD = re.compile(r"カードの更新[::]\s*不要")
+WRITE_TOOLS = ("Edit", "Write", "NotebookEdit")
+
+
+def card_moved_at(no, board=None):
+    """カードの「最後の動き」の時刻(秒)。なければ 0。"""
+    from datetime import datetime
+    cur = None
+    for line in Path(board or BOARD).read_text(encoding="utf-8").splitlines():
+        m = re.match(r"- #(\d+) ", line)
+        if m:
+            cur = m.group(1)
+        m = re.match(r"\s+- 最後の動き: (\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2})", line)
+        if m and cur == no:
+            try:
+                return datetime(*(int(x) for x in m.groups())).timestamp()
+            except ValueError:
+                return 0
+    return 0
+
+
+def card_on_board(no, board=None):
+    """カードが、タスクボードにあるか。読めなければ、あるものとして扱う。"""
+    try:
+        return bool(re.search(rf"^- #{no} ", Path(board or BOARD).read_text(encoding="utf-8"), re.M))
+    except Exception:
+        return True
+
+
+def pane_stop(data, no=None, snap=None, board=None):
+    """担当のペインが止まるとき。作業をした回なのに、カードを更新していなければ、続けさせる文を返す(なければ None)。"""
+    import time
+    no = no or pane_card()
+    if not no:
+        return None
+    path, sid = data["transcript_path"], data.get("session_id")
+    names, text = turn_work(path)
+    text = text + "\n" + (data.get("last_assistant_message") or "")
+    start = human_turn_start(path)
+    worked = any(n in WRITE_TOOLS for n in names) or len(names) >= 3
+    d = _snap(snap)
+    v = (d.get("touched") or {}).get(no)
+    t, who = (v.get("t", 0), v.get("s")) if isinstance(v, dict) else (v or 0, None)
+    wrote = start is not None and ((t >= start and (not who or not sid or who == sid))
+                                   or card_moved_at(no, board) >= start - start % 60)
+    gone = not card_on_board(no, board)  # 項目が全部済んで、カードを消した回。書き換える先がない
+    ok = (not worked) or wrote or gone or bool(NO_CARD.search(text))
+    d = _snap(snap)
+    d.setdefault("panes", {})[no] = {"session": sid, "t": time.time(), "ok": ok}
+    _write(d, snap)
+    if ok or data.get("stop_hook_active"):
+        return None
+    return (f"【00-pane: カード {no} 番を更新してから止まる】この回に作業をしたのに、カード {no} 番を書き換えていない。"
+            "このペインは、利用者がいつ閉じてもよいように、止まるたびに、このペインだけが知っていること"
+            "(調べた結果、決めた理由、次にやること)を、カードと経緯に書く: "
+            f"`{CMD}/card.py move {no} '<動きを 1〜2 文で>' --note '<細部>'`。項目と「次にやること」は Edit で直す。"
+            "書いたら、報告はやり直さず、「カードを更新した(何を書いたかを 1 行)」とだけ足す。"
+            "カードに書くことがない回(質問に答えただけ、など)なら、「カードの更新: 不要(理由)」と 1 行だけ書く。")
+
+
+def reply_findings(data):
+    """返事のあとに見る点(置き場所 3)。止めない。次の発言のときに渡すために、文の一覧で返す。"""
+    path = data["transcript_path"]
+    sid = data.get("session_id")
+    reasons = []
+    try:
+        if common.backlog_on() and not is_main(sid) and posted_without_check(path):
+            reasons.append("利用者が Backlog に登録した回なのに、board-check.py を実行していなかった。"
+                           f"`{CMD}/board-check.py --force` を実行し、出力を全部読む。")
+    except Exception:
+        pass
+    reasons += [str(x) for x in common.call_local("reply_findings", data, default=[])]
+    try:
+        text, used_tool = last_turn(path)
+    except Exception:
+        text, used_tool = "", False
+    text = data.get("last_assistant_message") or text
+    try:
+        origin = turn_origin(path)
+    except Exception:
+        origin = "human"
+    # サブエージェントの報告・裏の作業の知らせで始まった回の、短い返事は見ない
+    quiet = origin in ("peer", "task-notification") and len(text) < 400
+    if used_tool and text and not quiet and not ASK.search(text[-800:]) and "次の候補" not in text:
+        reasons.append(NO_NEXT)
+    try:
+        no = focus_card(human_turn_start(path), sid)
+        others = other_card_candidates(text, no)
+        if others:
+            reasons.append(focus_msg(no, others))
+    except Exception:
+        pass
+    return reasons
+
+
+def stop(data):
+    """返事のあと。止めない。見つけた点は控えて、次の発言のときに渡す。担当のペインの、カードの更新だけは、続けさせる。"""
+    sid = data.get("session_id")
+    if data.get("stop_hook_active"):
+        # 差し戻しのあとの、短い返事。控えは、差し戻す前の返事で作ったものを残す
+        try:
+            pane_say(PANE, data.get("last_assistant_message"), sid)
+            pane_stop(data)
+        except Exception:
+            pass
+        return 0
+    if pane_card():  # 担当のペインの返事(この回の文の全部)を控える。メインが見回りで読む
+        try:
+            pane_say(PANE, turn_work(data["transcript_path"])[1] or data.get("last_assistant_message"), sid)
+        except Exception:
+            pass
+    try:
+        reasons = reply_findings(data)
+    except Exception:
+        reasons = []
+    try:
+        why = pane_stop(data)
+    except Exception:
+        why = None
+    try:
+        save_pending(sid, reasons)
+    except Exception:
+        pass
+    if why:
+        log("Stop", "pane_stop", why[:120], sid)
+        print(json.dumps({"decision": "block", "reason": why}, ensure_ascii=False))
+        return 0
+    for r in reasons:
+        log("Stop", "deferred", r, sid)
+    return 0
+
+
+def main():
+    mode = (sys.argv[1:] or [""])[0]
+    if mode == "focus":
+        return set_focus((sys.argv[2:] or ["none"])[0])
+    if mode == "main":
+        return set_main((sys.argv[2:] or ["on"])[0])
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not BOARD.exists():  # タスクボードのないプロジェクトでは、何もしない
+        return 0
+    if mode == "pretool":
+        return pretool(data)
+    if mode == "posttool":
+        return posttool(data)
+    if mode == "prompt":
+        return prompt(data)
+    if mode == "stop":
+        return stop(data)
+    if mode:  # プロジェクトだけの入口(pane_local.py の mode_<名前>)
+        return int(common.call_local("mode_" + mode.replace("-", "_"), data, default=0) or 0)
+    return 0
+
+
+if __name__ == "__main__":
+    # プロジェクトだけの点検が `import pane_hook` したときに、このモジュールを 2 つ読み込まないようにする
+    sys.modules.setdefault("pane_hook", sys.modules["__main__"])
+    sys.exit(main())

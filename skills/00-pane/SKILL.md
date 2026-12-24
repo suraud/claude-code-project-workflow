@@ -1,0 +1,150 @@
+---
+name: 00-pane
+description: タスクボードのカード 1 枚ごとに tmux のペインを開いて進める仕組みを、このプロジェクトにインストールする。
+disable-model-invocation: true
+---
+
+# カードごとのペイン
+
+タスクボード(`00-board`)のカード 1 枚に、tmux のペインを 1 つ開いて進めるための、スクリプトと hook。利用者が見るセッション(メイン)がカードごとのペイン(担当のペイン)を開き、担当のペインは、そのカードだけを進める。
+
+進め方の決まり(役割、開く・見回る・閉じる、担当のペインの進め方)は、このフォルダの `pane.md` にある。この文書には、インストールの手順と、スクリプトの使い方を書く。
+
+## 前提
+
+| 要るもの | なくてもよいもの |
+|---|---|
+| `docs/00_前提/タスクボード.md`(書き方は `~/.claude/skills/00-board/format.md`) | `30-tmux` の skill(あれば、ペインを開く場所を決まりの順で選ぶ。なければ、右に開く) |
+| tmux の中で動かす Claude Code | `~/.claude/hooks/report-tab.py`(あれば、HTML をそれで開く。なければ、OS の既定のブラウザで開く) |
+| python3(標準ライブラリだけを使う) | Backlog(環境変数 `BACKLOG_BASE_URL`、`BACKLOG_API_KEY`。なければ、課題の確認を飛ばす) |
+
+## インストールの手順
+
+`/00-pane` と呼ばれたら、次の順で進める。書き換える前に、書き換える中身を利用者に見せて、了承を得る。
+
+1. `docs/00_前提/タスクボード.md` があることを確かめる。なければ、先にタスクボードを作るかを聞く
+2. プロジェクトの `.claude/settings.json` に、下の hook を足す(すでにある hook は残す)
+3. プロジェクトの `CLAUDE.md` の参照先に `~/.claude/skills/00-pane/pane.md` を足し(読むとき: メインは、ペインを開く・閉じる・見回る前。担当のペインは、最初に)、下の「CLAUDE.md に足す決まり」を足す
+4. プロジェクトごとの値が要るかを聞き、要るなら `.claude/00-pane.json` を作る(下の「設定」)
+5. `.gitignore` に、下の「状態のファイル」を足す
+6. `python3 ~/.claude/skills/00-pane/scripts/tests/test_pane.py` が通ることを確かめる
+
+### hook
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "~/.claude/skills/00-pane/scripts/pane_hook.py prompt 2>/dev/null || true", "timeout": 10 } ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "Bash|Edit|Write",
+        "hooks": [ { "type": "command", "command": "~/.claude/skills/00-pane/scripts/pane_hook.py pretool 2>/dev/null || true", "timeout": 10 } ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Bash|Edit|Write",
+        "hooks": [ { "type": "command", "command": "~/.claude/skills/00-pane/scripts/pane_hook.py posttool 2>/dev/null || true", "timeout": 10 } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "~/.claude/skills/00-pane/scripts/pane_hook.py stop 2>/dev/null || true", "timeout": 10 } ] }
+    ]
+  }
+}
+```
+
+hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` には登録しない)。タスクボードのないプロジェクトで実行されても、何もしない。
+
+`00-board` の hook(`board.py hook-edit`、`hook-start`)とは、渡すものが重ならない。`00-board` の hook は、ボードの作り直し、セッションの最初のカードの一覧、長い文の知らせを出す。この skill の hook は、役割、カードの直すところ、書き換えたカードの全体を出す。
+
+### CLAUDE.md に足す決まり
+
+プロジェクトの `CLAUDE.md` に、次の中身を足す。言い回しは、そのプロジェクトの書き方に合わせる。
+
+- カードの作業は、担当のペインだけでやる。メインは、カードの作業をしない。利用者が番号を言ったとき、または、メインが出した今日の案を利用者が了承したときに、メインが `~/.claude/skills/00-pane/scripts/pane.py open <番号>` で開く
+- 1 つ済んだら止まり、済んだことを言い、次の候補を並べて(推すものを先頭に)利用者に選んでもらう。次の候補は、メインは全体の仕事から、担当のペインは自分のカードの項目から出す
+- カードの「最後の動き」は `card.py move`、列の移動は `card.py to` で書く。タスクボード、経緯、`CLAUDE.md`、`TODO.md`、`docs/00_前提/` の md は、Write で全体を書き直さない
+- メインのセッションの最初に `board-check.py` を実行する
+
+## スクリプト
+
+どれも `~/.claude/skills/00-pane/scripts/` にある。プロジェクトのフォルダ(その中のどこでもよい)で実行する。細かい使い方は、各スクリプトの先頭の説明にある。
+
+| 命令 | すること | 使うのは |
+|---|---|---|
+| `pane.py open <番号> [--note '<指示>']` | カードの担当のペインを開く | メイン |
+| `pane.py list [--screen 行数]` | 開いているペインの一覧 | メイン |
+| `pane.py review [番号]` | 見回り。担当のペインと利用者のやり取りの、読んでいない分を出す | メイン |
+| `pane.py close <番号> [--force]` | ペインを閉じる | メイン |
+| `pane.py show <HTML>` | HTML の題名と本文の先頭にカードの番号を入れて、開く | 担当のペイン |
+| `card.py move <番号> '<動き>' [--note '<細部>']` | 「最後の動き」を書く。前の動きと細部を `タスクボード_経緯.md` に移す | どちらも |
+| `card.py to <番号> <やる\|待ち\|手が空いたら>` | カードを別の列の先頭へ移す | どちらも |
+| `board-check.py [--force]` | カードの課題の新しいコメントを確かめる(Backlog)。今日の案と、今日・明日の会議を出す | どちらも |
+| `pane_hook.py focus <番号\|none>` | tmux の外で、このセッションが進めるカードを決める | tmux の外のセッション |
+| `pane_hook.py main <on\|off>` | このセッションを、メインにする・やめる(`pane.py open` が on を付ける) | メイン |
+
+担当のペイン(環境変数 `BOARD_CARD` がある)では、`card.py` と `board-check.py` は、自分のカードだけを扱う。
+
+## 設定
+
+プロジェクトの `.claude/00-pane.json` に書く。ファイルも、どの値も、なくてよい。
+
+```json
+{
+  "model": "claude-opus-5-6",
+  "effort": "high",
+  "first_note": "担当のペインの最初の指示に足す文",
+  "pane_note": "担当のペインに、発言のたびに渡す文に足す文",
+  "main_note": "メインに、発言のたびに渡す文に足す文",
+  "name_mark": "自分の名前の一部",
+  "issue_key_filter": "PROJ",
+  "auto_issue_re": "アラート",
+  "auto_sender_re": "サポート",
+  "project_tags": { "ALL": "ALL_PROJ-" },
+  "local": "scripts/pane_local.py"
+}
+```
+
+| 値 | 使われ方 |
+|---|---|
+| `model`、`effort` | 担当のペインの claude を起動するときのモデルと effort。なければ、指定せずに起動する |
+| `first_note`、`pane_note`、`main_note` | そのプロジェクトだけの決まりを、決まった文に足す |
+| `name_mark` | `board-check.py` が、お知らせの本文にこの文字があれば ★ を付ける。「課題の期限日」の行の担当にこの文字があれば、その課題の期限日も今日の案に数える |
+| `issue_key_filter` | `board-check.py` が、カードにない課題の注意で見る課題キーを、この正規表現で絞る |
+| `auto_issue_re`、`auto_sender_re` | `board-check.py` が、お知らせの注意から除く、自動の課題の件名と、送り主の名前の正規表現 |
+| `project_tags` | 項目の先頭の `[ALL]` のような呼び名と、課題キーの先頭の対応。「課題」の行の漏れを見るのに使う |
+| `local` | プロジェクトだけの点検のファイル(既定は `scripts/pane_local.py`) |
+
+## プロジェクトだけの点検
+
+プロジェクトだけの決まり(文面や計画書の点検など)は、プロジェクトの `scripts/pane_local.py` に置く。次の名前の関数があれば、hook と `board-check.py` が呼ぶ。どれも、なくてよい。ファイルの中から `import pane_hook` で、hook の関数と状態の置き場を使える。
+
+| 関数 | 呼ばれるとき | 返すもの |
+|---|---|---|
+| `pretool_gates(data)` | 道具の手前(共通の点検より先) | 止める文か `None` |
+| `posttool_notes(data)` | 道具のあと | 渡す文 |
+| `prompt_notes(data)` | 発言のとき | 渡す文 |
+| `reply_findings(data)` | 返事のあと | 次の発言のときに渡す文の一覧 |
+| `card_findings(番号, カード)` | カードの直すところを見るとき | 文の一覧(先頭を「N 番: 」にする) |
+| `mode_<名前>(data)` | `pane_hook.py <名前>` と呼ばれたとき | 終了コード |
+| `board_check_notes(only)` | `board-check.py` の出力の終わり | 出す文の一覧 |
+
+点検を足すときの置き場所の決め方は、`scripts/pane_hook.py` の先頭にある。
+
+## 状態のファイル
+
+プロジェクトの `.claude/` の下に作る。git には入れない。
+
+```
+.claude/board-cards.json
+.claude/board-check.json
+.claude/hook-log.jsonl
+.claude/hook-pending.json
+.claude/hook-state.json
+.claude/pane-log/
+```
+
+どのペインがどのカードかは、tmux のペインの印(`@board_card` と、プロジェクトのフォルダの `@board_root`)で持つ。ペインが閉じると、印も消える。
+
+## 直すとき
+
+スクリプトを直したら、`python3 ~/.claude/skills/00-pane/scripts/tests/test_pane.py` を通す。新しい点検を足したら、当たる形と当たらない形を、試しに足す。

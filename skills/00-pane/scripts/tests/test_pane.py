@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""00-pane のスクリプトの試し。`python3 scripts/tests/test_pane.py`(失敗があれば終了コード 1)。
+
+スクリプトを直したら、必ず通す。新しい点検を足したら、その点検の「当たる形」と「当たらない形」を、ここに足す。
+プロジェクトは、一時フォルダに作った、にせのもの(タスクボード、設定、プロジェクトだけの点検)。控えの置き場も
+一時フォルダに替えるので(HOOK_GATE_STATE)、本物のプロジェクトは読まず、汚さない。tmux と Backlog は使わない。
+"""
+import contextlib
+import fcntl
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+HOOK, CARD, PANE = SCRIPTS / "pane_hook.py", SCRIPTS / "card.py", SCRIPTS / "pane.py"
+CHECK = "board-" + "check.py"  # 名前を分けて書く(この試しを流すコマンドを、hook が読み違えないため)
+
+# ---- にせのプロジェクト ----
+PROJ = Path(tempfile.mkdtemp(prefix="proj-")) / "99_試し"
+(PROJ / "docs/00_前提").mkdir(parents=True)
+(PROJ / ".claude").mkdir()
+(PROJ / "scripts").mkdir()
+BOARD_TEXT = (
+    "# タスクボード\n\n## 自分がやる・決める\n\n"
+    "- #36 【運用】バックアップ\n  - 課題: PROJ_IN-575\n  - 最後の動き: 2026-12-21 09:00 知らせた\n"
+    "  - [ ] 18. [575] 訂正を知らせる PROJ_DEV-2017\n  - [ ] 15. 待ち: 1/5 に確かめる\n\n"
+    "- #91 【運用】待ちだけ\n  - 課題: PROJ_ALL-1\n  - [ ] 1. 待ち: 返事\n\n"
+    "- #92 【運用】済み\n  - [x] 1. 済んだ\n")
+(PROJ / "docs/00_前提/タスクボード.md").write_text(BOARD_TEXT, encoding="utf-8")
+(PROJ / ".claude/00-pane.json").write_text(json.dumps({
+    "model": "claude-test-1", "effort": "high", "first_note": "案の HTML は、決まった命令で作る。",
+    "project_tags": {"ALL": "PROJ_ALL-"}, "name_mark": "山田", "issue_key_filter": "PROJ",
+    "main_note": "定例の資料も、メインの仕事。", "pane_note": "文面は、文面の書き方のとおりに書く。"}, ensure_ascii=False), encoding="utf-8")
+(PROJ / "scripts/pane_local.py").write_text('''
+import pane_hook
+
+def pretool_gates(data):
+    cmd = str((data.get("tool_input") or {}).get("command") or "")
+    return "LOCAL-DENY " + pane_hook.TAG if "local-deny" in cmd else None
+
+def posttool_notes(data):
+    return "LOCAL-POST" if str((data.get("tool_input") or {}).get("file_path") or "").endswith(".local") else ""
+
+def prompt_notes(data):
+    return "LOCAL-PROMPT" if "local" in (data.get("prompt") or "") else ""
+
+def reply_findings(data):
+    return ["LOCAL-REPLY"] if "local" in (data.get("last_assistant_message") or "") else []
+
+def card_findings(no, card):
+    return [no + " 番: LOCAL-CARD"] if "LOCAL" in card["place"] else []
+
+def mode_which(data):
+    print(pane_hook.__name__)
+    return 0
+
+def board_check_notes(only):
+    return ["注意(LOCAL): " + (only or "全部")]
+''', encoding="utf-8")
+
+STATE = Path(tempfile.mkdtemp(prefix="hookstate-"))
+for k in ("BOARD_CARD", "CLAUDE_PROJECT_DIR", "CARD_LOCK"):
+    os.environ.pop(k, None)  # カードの担当のペインで流しても、同じ結果にする
+os.environ.update({"BOARD_ROOT": str(PROJ), "HOOK_GATE_STATE": str(STATE),
+                   "HOOK_GATE_PANES": "",  # 開いているペインは、ないことにする(本物の tmux の状態で、結果が変わらないように)
+                   "BACKLOG_BASE_URL": "http://localhost.invalid", "BACKLOG_API_KEY": "x"})  # 呼ぶところは、にせものに替える
+
+sys.path.insert(0, str(SCRIPTS))
+import card  # noqa: E402
+import pane as pn  # noqa: E402
+import pane_hook as hg  # noqa: E402
+
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+results = []
+
+
+def check(name, cond):
+    results.append(bool(cond))
+    print(("OK  " if cond else "NG  ") + name)
+
+
+def run(mode, data, env=None):
+    r = subprocess.run([sys.executable, str(HOOK), mode], input=json.dumps(data), capture_output=True, text=True,
+                       env=env or dict(os.environ))
+    return r.returncode, r.stdout
+
+
+def transcript(said, reply, tools=(), seconds_ago=60):
+    """1 回分の会話の記録を作る。"""
+    ts = (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).isoformat().replace("+00:00", "Z")
+    p = Path(tempfile.mkdtemp(prefix="tr-")) / "t.jsonl"
+    content = [{"type": "tool_use", "name": "Bash", "input": {"command": c}} for c in tools] + [{"type": "text", "text": reply}]
+    lines = [{"type": "user", "timestamp": ts, "message": {"content": said}},
+             {"type": "assistant", "timestamp": ts, "message": {"content": content}}]
+    p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines), encoding="utf-8")
+    return str(p)
+
+
+print("== 0. プロジェクトの場所と設定")
+check("BOARD_ROOT のプロジェクトを読む", hg.BOARD == PROJ / "docs/00_前提/タスクボード.md" and card.BOARD == hg.BOARD and pn.ROOT == PROJ)
+noenv = {k: v for k, v in os.environ.items() if k not in ("BOARD_ROOT", "CLAUDE_PROJECT_DIR")}
+where = lambda env, cwd: subprocess.run([sys.executable, "-c", "import common; print(common.ROOT)"], capture_output=True, text=True,
+                                        env=dict(env, PYTHONPATH=str(SCRIPTS)), cwd=str(cwd)).stdout.strip()
+check("環境変数がなければ、いまのフォルダから上へたどって、タスクボードのあるフォルダを見つける",
+      Path(where(noenv, PROJ / "docs/00_前提")).resolve() == PROJ.resolve())
+check("CLAUDE_PROJECT_DIR があれば、そこから探す(中のフォルダで起動していても、上へたどる)",
+      Path(where(dict(noenv, CLAUDE_PROJECT_DIR=str(PROJ / "docs")), tempfile.gettempdir())).resolve() == PROJ.resolve())
+empty = tempfile.mkdtemp(prefix="noboard-")
+rc, out = run("prompt", {"session_id": "E", "prompt": "こんにちは"}, env=dict(noenv, BOARD_ROOT=empty, BOARD_CARD="36"))
+check("タスクボードのないプロジェクトでは、hook は何もしない", rc == 0 and out.strip() == "")
+check("設定のモデルと effort を読む(pane.py は、起動のときに付ける)", pn.common.config()["model"] == "claude-test-1")
+
+rows = "\n".join(["36\t%1\tclaude\t0\t" + str(PROJ) + "\t/tmp", "36\t%2\tclaude\t0\t/work/別のプロジェクト\t" + str(PROJ),
+                  "77\t%3\tclaude\t1\t\t" + str(PROJ / "docs"), "78\t%4\tclaude\t0\t\t/work/別のプロジェクト", "\t%5\tzsh\t0\t\t" + str(PROJ)])
+check("ペインは、プロジェクトの印で見分ける(別のプロジェクトの同じ番号のカードは、数えない。印のない古いペインは、いまのフォルダで見分ける)",
+      pn.common.pick_panes(rows) == [("36", "%1", "claude", False), ("77", "%3", "claude", True)])
+
+print("== 1. 返事のあと(Stop)には止めない。見つけた点は、次の発言のときに渡す")
+sid = "TEST-stop"
+plain = "済みました。ファイルを書き換えました。"
+tr = transcript("36 番を進めて", plain, tools=["ls"])
+rc, out = run("stop", {"session_id": sid, "transcript_path": tr, "last_assistant_message": plain})
+check("次の候補のない返事でも、止めない(出力なし・終了コード 0)", rc == 0 and out.strip() == "")
+pend = json.loads((STATE / "hook-pending.json").read_text(encoding="utf-8"))
+check("見つけた点を控える", sid in pend and any("次の候補" in r for r in pend[sid]["reasons"]))
+rc, out = run("prompt", {"session_id": sid, "prompt": "つぎ"})
+check("次の発言のときに渡す", rc == 0 and "前の返事と作業に、次の点があった" in out and "次の候補" in out)
+rc, out = run("prompt", {"session_id": sid, "prompt": "つぎ"})
+check("渡すのは 1 回だけ", "前の返事と作業に、次の点があった" not in out)
+ok_reply = ("済みました。\n\n**次の候補**(カード 36 番の中から)\n\n| # | カード 36 番の項目 | 中身 |\n|---|---|---|\n"
+            "| 1 | 項目 19 | 案を作る |\n\n項目 19 の案を作ってよいですか。")
+tr = transcript("36 番を進めて", ok_reply, tools=["ls"])
+rc, out = run("stop", {"session_id": sid, "transcript_path": tr, "last_assistant_message": ok_reply})
+pend = json.loads((STATE / "hook-pending.json").read_text(encoding="utf-8"))
+check("決まりどおりの返事では、何も控えない", rc == 0 and out.strip() == "" and sid not in pend)
+for name, reply in [("「〜ますか。」で終わる問い", "直しました。\n\n年始まで伏せますか。"),
+                    ("「大丈夫ですか。」で終わる問い", "案を開きました。\n\nこの案のまま投稿して大丈夫ですか。"),
+                    ("「教えてください。」で終わるお願い", "図を開きました。\n\n分かりにくい所があれば教えてください。")]:
+    tr = transcript("x", reply, tools=["ls"])
+    got = hg.reply_findings({"session_id": sid, "transcript_path": tr, "last_assistant_message": reply})
+    check("質問と読む: " + name, hg.NO_NEXT not in got)
+for name, reply in [("「戻り次第」", "案はできていて、いまは別のサブエージェントに点検させています。結果が戻り次第、指摘を取り込んで HTML で開きます。"),
+                    ("「終わったら」", "カードを更新しました。点検はまだ続いていて、終わったら案を HTML で開きます。"),
+                    ("「待つ間」", "点検を待つ間に、分かったことをカードと経緯に書きます。"),
+                    ("「届いたら」", "確認のコマンドが裏に回りました。結果が届いたら、報告します。")]:
+    tr = transcript("x", reply, tools=["ls"])
+    got = hg.reply_findings({"session_id": sid, "transcript_path": tr, "last_assistant_message": reply})
+    check("待ちを書いた返事は、次の候補がないと読まない: " + name, hg.NO_NEXT not in got)
+tr = transcript("x", plain, tools=["ls"])
+check("待ちも候補も書いていない返事は、控える",
+      hg.NO_NEXT in hg.reply_findings({"session_id": sid, "transcript_path": tr, "last_assistant_message": plain}))
+asked = "確かめました。次の候補はカード 36 番の項目 15 です。どうしますか。"
+tr = transcript("おくった", asked, tools=["ls"])
+check("「送った」回に Backlog との見比べを実行していなければ、控える",
+      any("実行していなかった" in r for r in hg.reply_findings({"session_id": sid, "transcript_path": tr})))
+tr2_ = transcript("おくった", asked, tools=["python3 scripts/" + CHECK + " --force"])
+check("実行していれば、控えない",
+      not any("実行していなかった" in r for r in hg.reply_findings({"session_id": sid, "transcript_path": tr2_})))
+src = HOOK.read_text(encoding="utf-8")
+check("Stop で止める出力(decision: block)は、担当のペインのカードの更新の 1 か所だけ", src.count('"decision"') == 1 and "'decision'" not in src)
+rc, out = run("stop", {"session_id": sid, "transcript_path": tr})
+check("担当のペインでないセッションは、Stop で止めない", rc == 0 and out.strip() == "")
+check("「押した」の回に card.py move を実行していれば、board-check.py を実行した回と数える",
+      not hg.posted_without_check(transcript("おした", "確かめた", tools=["card.py move 70 '登録した' --note 'x'"])))
+check("card.py move に --no-check を付けた回と、何も実行していない回は、実行していないと数える",
+      hg.posted_without_check(transcript("おした", "確かめた", tools=["card.py move 70 '登録した' --no-check"]))
+      and hg.posted_without_check(transcript("押した", "確かめた", tools=["ls"])))
+
+print("== 2. ほかのカードを候補にしていないか(当たる形・当たらない形)")
+bad1 = ("済みました。\n\n**次の候補**\n\n| # | カードと項目 | 中身 |\n|---|---|---|\n| 1 | 36 番 項目 14 | 報告 |\n"
+        "| 2 | 19 番 項目 13 | 10:00 に確かめる |\n| 3 | 36 番 項目 7 | 575 |\n")
+good = ("済みました。\n\n**次の候補**(カード 36 番の中から)\n\n| # | カード 36 番の項目 | 中身 |\n|---|---|---|\n"
+        "| 1 | 項目 14 | 報告 |\n| 2 | 項目 7 | 575 |\n\n1 番を推します。")
+bad2 = "次の候補\n1. カードの 19 番の項目 13\n2. 21 番の項目 5"
+none1 = "カード 36 番の中に次の候補がなくなったので、移るカードを候補にします。次の候補\n| 1 | 19 番 項目 13 | x |"
+none2 = "カード 36 番の中に次の候補がなくなりました。\n\n次の候補\n| 1 | 19 番 項目 13 | x |"
+brd = Path(tempfile.mkdtemp(prefix="board-")) / "タスクボード.md"
+brd.write_text(BOARD_TEXT, encoding="utf-8")
+check("表の「19 番 項目 13」を拾う", hg.other_card_candidates(bad1, "36", brd) == ["19"])
+check("36 番だけなら当たらない", hg.other_card_candidates(good, "36", brd) == [])
+check("「カードの 19 番」「21 番の項目」を拾う", hg.other_card_candidates(bad2, "36", brd) == ["19", "21"])
+check("「候補がなくなった」と書けば当たらない", hg.other_card_candidates(none1, "36", brd) == [])
+check("「候補がなくなりました」も同じ", hg.other_card_candidates(none2, "36", brd) == [])
+check("進めているカードがなければ当たらない", hg.other_card_candidates(bad1, None, brd) == [])
+tomain = good + "\n\nメインへの連絡が 1 つあります。案を開く手前の hook が、PROJ_ALL-2535(カード 19 番)の案を数えました。\n続きの行にも 21 番の項目 5 と書く。\n"
+check("「メインへ」の段落に出たカードの番号は、次の候補に数えない", hg.other_card_candidates(tomain, "36", brd) == [])
+check("「メインへ」の段落のあとの、空の行をはさんだ候補は拾う", hg.other_card_candidates(tomain + "\n| 2 | 19 番 項目 13 | x |\n", "36", brd) == ["19"])
+check("残りが「待ち:」だけのカードでは当たらない", hg.other_card_candidates(bad1.replace("36", "91"), "91", brd) == [])
+check("利用者が動ける項目を数える", len(hg.my_items("36", brd)) == 1 and hg.my_items("91", brd) == [])
+
+print("== 3. いま進めているカード(セッションごと)")
+snap = str(Path(tempfile.mkdtemp(prefix="snap-")) / "s.json")
+now = time.time()
+
+
+def w(x):
+    Path(snap).write_text(json.dumps(x), encoding="utf-8")
+
+
+def r():
+    return json.loads(Path(snap).read_text(encoding="utf-8"))
+
+
+w({"touched": {"36": now - 10, "91": now - 5000}})
+check("1 枚書き換えた回でも、進めているカードを推しはからない", hg.focus_card(now - 100, "S1", snap, brd) is None)
+w({"touched": {"36": now - 5000}, "focus": {"S1": {"no": "36", "t": now - 500, "session": "S1", "manual": True}}})
+check("命令で決めたカードは、次の回にも引き継ぐ", hg.focus_card(now - 100, "S1", snap, brd) == "36")
+check("別のセッションには引き継がない", hg.saved_focus("S2", snap, brd) is None)
+w(r() | {"touched": {"36": {"t": now - 5, "s": "S2"}, "91": {"t": now - 5, "s": "S2"}}})
+check("別のセッションが書き換えても、こちらの控えは変わらない", hg.focus_card(now - 100, "S1", snap, brd) == "36")
+w({"touched": {"91": now - 10}, "focus": {"no": "36", "t": now - 5, "session": None, "manual": True}})
+check("この回の focus の命令が勝つ", hg.focus_card(now - 100, "S1", snap, brd) == "36")
+w({"focus": {"S1": {"no": "92", "t": now, "session": "S1"}}})
+check("項目が残っていないカードは返さない", hg.saved_focus("S1", snap, brd) is None)
+
+print("== 4. タスクボードの状態")
+fb = brd.parent / "f.md"
+fb.write_text("- #7 x\n  - 最後の動き: 2026-12-21 11:30 ごろ 確かめた\n", encoding="utf-8")
+check("最後の動きが、いまより先のカードを拾う(11:18 に「11:30」)", hg.board_future(datetime(2026, 12, 21, 11, 18), fb) == [("7", "11:30")])
+check("過ぎた時刻は拾わない", hg.board_future(datetime(2026, 12, 21, 11, 31), fb) == [])
+w({"touched": {"66": {"t": now - 60, "s": "OTHER"}, "36": {"t": now - 60, "s": "ME"}, "5": {"t": now - 4 * 3600, "s": "OTHER"}}})
+check("別のセッションが書き換えているカードを見分ける(3 時間まで)", hg.other_sessions_cards("ME", snap) == {"66"})
+mb = brd.parent / "m.md"
+mb.write_text("## 自分がやる・決める\n- #1 a\n  - [ ] 1. 待ち: 返事\n## 相手の回答待ち\n- #2 b\n  - [ ] 1. やる\n- #3 c\n  - [ ] 1. 待ち: 返事\n", encoding="utf-8")
+check("列と、済んでいない先頭の項目の食い違いを拾う", [x.split(" 番")[0] for x in hg.board_mismatch(mb)] == ["1", "2"])
+kb = brd.parent / "k.md"
+kb.write_text("## 自分がやる・決める\n"
+              "- #1 a\n  - 課題: PROJ_IN-1\n  - 期限: 2026-12-01\n  - [ ] 1. [ALL] 返す PROJ_DEV-9\n  - [ ] 2. 前例: PROJ_DEV-8 を見る\n"
+              "- #2 b\n  - 期限: 2026-12-30\n  - [ ] 1. やる PROJ_DEV-7(期限: 2027-01-10)\n"
+              "- #3 c\n  - 課題: PROJ_IN-3\n  - 場所: LOCAL の計画\n  - 期限: 2027-03-01\n", encoding="utf-8")
+kd = hg.board_keys_and_due(date(2026, 12, 24), kb)
+check("項目の課題キーと、項目の先頭のプロジェクトの呼び名が「課題」の行にないカードを拾う(前例の参照は除く)",
+      any(x.startswith("1 番") and "PROJ_DEV-9" in x and "[ALL] の課題" in x and "PROJ_DEV-8" not in x for x in kd))
+check("「課題」の行がないカードは、課題キーの漏れを見ない", not any(x.startswith("2 番") and "課題」の行にない" in x for x in kd))
+check("過ぎた期限と、項目の期限より前の期限を拾う",
+      any(x.startswith("1 番") and "過ぎている" in x for x in kd) and any(x.startswith("2 番") and "より前のまま" in x for x in kd))
+check("プロジェクトだけの点検(card_findings)の点を、続けて出す", "3 番: LOCAL-CARD" in kd)
+
+print("== 5. 道具の手前(pretool)")
+bash = lambda s, cmd: {"session_id": s, "tool_name": "Bash", "tool_input": {"command": cmd}}
+rc, out = run("pretool", bash("G9", "ls"))
+check("pretool: ふつうの Bash では何も出さない", rc == 0 and out.strip() == "")
+rc, out = run("pretool", bash("G9", "python3 scripts/" + CHECK + " --force | tail -5"))
+check("pretool: Backlog との見比べの出力を絞るのを止める", '"deny"' in out)
+rc, out = run("pretool", bash("G9", "cd x && ~/.claude/skills/00-pane/scripts/" + CHECK + " --force > /tmp/out.txt"))
+check("pretool: 直接実行して、リダイレクトで絞るのも止める", '"deny"' in out)
+rc, out = run("pretool", bash("G9", "~/.claude/skills/00-pane/scripts/" + CHECK + " --force 2>&1"))
+check("pretool: 見比べだけの実行は通す", out.strip() == "")
+rc, out = run("pretool", bash("G9", "grep -n 今日の案 ~/.claude/skills/00-pane/scripts/" + CHECK + " | head -3"))
+check("pretool: スクリプトのファイルを読むだけなら通す", out.strip() == "")
+rc, out = run("pretool", bash("G9", "echo local-deny"))
+check("pretool: プロジェクトだけの点検(pretool_gates)が止める。中から、この hook の値を使える", '"deny"' in out and "LOCAL-DENY 【00-pane】" in out)
+
+print("== 6. 「最後の動き」を手で書かせない(last_move_gate)")
+B = str(PROJ / "docs/00_前提/タスクボード.md")
+e = lambda old, new: {"tool_name": "Edit", "tool_input": {"file_path": B, "old_string": old, "new_string": new}}
+check("Edit で「最後の動き」を書き換えるのを止める",
+      bool(hg.last_move_gate(e("  - 最後の動き: 2026-12-21 09:00 a", "  - 最後の動き: 2026-12-21 11:30 b"))))
+check("「最後の動き」を変えない Edit は通す",
+      hg.last_move_gate(e("  - 最後の動き: 2026-12-21 09:00 a\n  - [ ] 1. x", "  - 最後の動き: 2026-12-21 09:00 a\n  - [x] 1. x")) is None)
+check("ほかの行の Edit は通す", hg.last_move_gate(e("  - 期限: 2026-12-21", "  - 期限: 2026-12-22")) is None)
+check("新しいカードを作る Edit は通す",
+      hg.last_move_gate(e("## 手が空いたら", "- #70 【運用】新しい件\n  - 最後の動き: 2026-12-21 13:00 作った\n\n## 手が空いたら")) is None)
+script = "python3 - <<'EOF'\np='docs/00_前提/タスクボード.md'\ns=open(p).read().replace('最後の動き: a','最後の動き: b')\nopen(p,'w').write(s)\nEOF"
+check("スクリプトで「最後の動き」を書き換える Bash を止める", bool(hg.last_move_gate(bash("x", script))))
+check("card.py は通す", hg.last_move_gate(bash("x", "card.py move 36 '最後の動き: を書く' --board docs/00_前提/タスクボード.md")) is None)
+check("読むだけの Bash は通す", hg.last_move_gate(bash("x", "grep -n '最後の動き' docs/00_前提/タスクボード.md")) is None)
+wb = brd.parent / "w" / "タスクボード.md"
+wb.parent.mkdir(exist_ok=True)
+wb.write_text(BOARD_TEXT, encoding="utf-8")
+wr = lambda content: {"tool_name": "Write", "tool_input": {"file_path": str(wb), "content": content}}
+check("Write で全体を書き直して「最後の動き」を変えるのを止める", bool(hg.last_move_gate(wr(BOARD_TEXT.replace("09:00 知らせた", "11:30 直した")))))
+check("「最後の動き」を変えない Write は通す", hg.last_move_gate(wr(BOARD_TEXT.replace("[ ] 18.", "[x] 18."))) is None)
+
+print("== 7. card.py(最後の動きを書く)")
+d = Path(tempfile.mkdtemp(prefix="card-"))
+bd, hs = d / "タスクボード.md", d / "タスクボード_経緯.md"
+bd.write_text(BOARD_TEXT, encoding="utf-8")
+hs.write_text("# 経緯\n\n### 36 番 バックアップ\n- 2026-12-20 古い動き\n\n### 1 番 別\n- x\n", encoding="utf-8")
+t0 = datetime(2026, 12, 21, 13, 5)
+rc = card.move("36", "PROJ_ALL-2455 で訂正を伝えた", "コメント 439999", bd, hs, now=t0)
+text, hist = bd.read_text(encoding="utf-8"), hs.read_text(encoding="utf-8")
+check("時刻を、スクリプトが入れる", rc == 0 and "  - 最後の動き: 2026-12-21 13:05 PROJ_ALL-2455 で訂正を伝えた" in text)
+check("前の動きを、経緯のそのカードの節の先頭に移す",
+      "2026-12-21 09:00 知らせた" in hist
+      and hist.index("2026-12-21 09:00 知らせた") < hist.index("2026-12-20 古い動き") < hist.index("### 1 番"))
+check("細部(--note)も経緯に残す", "細部: コメント 439999" in hist)
+check("文と項目の課題キーを「課題」の行に足す", "  - 課題: PROJ_IN-575、PROJ_ALL-2455、PROJ_DEV-2017" in text)
+check("ほかのカードは変えない", "- #91 【運用】待ちだけ\n  - 課題: PROJ_ALL-1\n  - [ ] 1. 待ち: 返事" in text)
+rc = card.move("91", "返事を待つ", "", bd, hs, now=t0)
+text = bd.read_text(encoding="utf-8")
+check("「最後の動き」のないカードには、行を足す",
+      "  - 課題: PROJ_ALL-1\n  - 最後の動き: 2026-12-21 13:05 返事を待つ\n  - [ ] 1. 待ち: 返事" in text)
+check("経緯に節のないカードは、節を作る", "### 91 番" not in hs.read_text(encoding="utf-8") and card.move("91", "もう 1 回", "", bd, hs, now=t0) == 0
+      and "### 91 番" in hs.read_text(encoding="utf-8"))
+check("ないカードは、失敗で終わる", card.move("999", "x", "", bd, hs) == 1)
+card.move("36", "いま", "", bd, hs)
+check("書いた時刻は、hook が「先の時刻」と見ない", "36" not in [no for no, _ in hg.board_future(datetime.now(), bd)])
+nh = d / "ない" / "タスクボード_経緯.md"
+nh.parent.mkdir()
+check("経緯のファイルがなければ、作る", card.move("36", "もう一度", "細部", bd, nh, now=t0) == 0 and "### 36 番" in nh.read_text(encoding="utf-8"))
+nk = d / "課題なし.md"
+nk.write_text("## 自分がやる・決める\n\n- #77 課題のないカード\n  - [ ] 1. やる PROJ_DEV-5\n", encoding="utf-8")
+check("「課題」の行がないカードでも書ける(課題キーは足さない)",
+      card.move("77", "進めた", "", nk, nh, now=t0) == 0 and "課題:" not in nk.read_text(encoding="utf-8") and "最後の動き: 2026-12-21 13:05 進めた" in nk.read_text(encoding="utf-8"))
+
+print("== 7-2. card.py を同時に実行する(ロック)")
+lk = d / "lock.json"
+env = dict(os.environ, CARD_LOCK=str(lk))
+cmd = lambda no, msg: [sys.executable, str(CARD), "move", no, msg, "--note", "細部 " + msg, "--board", str(bd), "--history", str(hs)]
+before = bd.read_text(encoding="utf-8")
+with open(lk, "a") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    p = subprocess.Popen(cmd("36", "待たされる"), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(1.0)
+    check("ほかがロックを持っている間は、書かずに待つ", p.poll() is None and bd.read_text(encoding="utf-8") == before)
+p.wait(timeout=20)
+check("ロックが外れたら、書いて終わる", p.returncode == 0 and "待たされる" in bd.read_text(encoding="utf-8"))
+ps = [subprocess.Popen(cmd(no, "同時 %d 回目" % i), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+      for i in range(6) for no in ("36", "91")]
+rcs = [q.wait(timeout=60) for q in ps]
+hist = hs.read_text(encoding="utf-8")
+check("12 個を同時に実行しても、全部が終わり、経緯に 12 個とも残る",
+      all(x == 0 for x in rcs) and all(hist.count("細部 同時 %d 回目" % i) == 2 for i in range(6)))
+text = bd.read_text(encoding="utf-8")
+check("同時に実行したあとも、タスクボードの形は崩れない(カードの数、最後の動きは 1 枚に 1 行)",
+      text.count("\n- #") == before.count("\n- #")
+      and all(sum(l.startswith("  - 最後の動き:") for l in text.split("\n")[slice(*card.card_span(text.split("\n"), no))]) == 1 for no in ("36", "91")))
+
+print("== 7-3. card.py to(カードを別の列へ移す)")
+tb = d / "移す.md"
+tb.write_text("# タスクボード\n\n## 相手の回答待ち\n\n- #1 A\n  - 期限: 2026-12-25\n  - [ ] 1. やる\n- #2 B\n  - [ ] 1. 待ち: 返事\n\n- #3 C\n\n"
+              "## 自分がやる・決める\n\n- #4 D\n  - 期限: 未設定\n\n## 手が空いたら\n\n- #5 E\n", encoding="utf-8")
+src_tb = tb.read_text(encoding="utf-8")
+check("card.py to: カードを、移す先の列の先頭へ、中身を変えずに移す",
+      card.to("1", "やる", tb) == 0
+      and tb.read_text(encoding="utf-8") == "# タスクボード\n\n## 相手の回答待ち\n\n- #2 B\n  - [ ] 1. 待ち: 返事\n\n- #3 C\n\n"
+      "## 自分がやる・決める\n\n- #1 A\n  - 期限: 2026-12-25\n  - [ ] 1. やる\n- #4 D\n  - 期限: 未設定\n\n## 手が空いたら\n\n- #5 E\n")
+after = tb.read_text(encoding="utf-8")
+check("card.py to: 同じ列にあるカードと、ないカードは、書き換えない", card.to("1", "やる", tb) == 0 and card.to("99", "待ち", tb) == 1 and tb.read_text(encoding="utf-8") == after)
+check("card.py to: 節の最後のカードを移しても、行はなくならず、節の区切りの空行が残る",
+      card.to("3", "手が空いたら", tb) == 0 and sorted(l for l in tb.read_text(encoding="utf-8").split("\n") if l) == sorted(l for l in src_tb.split("\n") if l)
+      and "- #2 B\n  - [ ] 1. 待ち: 返事\n\n## 自分がやる・決める" in tb.read_text(encoding="utf-8") and "## 手が空いたら\n\n- #3 C\n- #5 E\n" in tb.read_text(encoding="utf-8"))
+x = subprocess.run([sys.executable, str(CARD), "to", "4", "待ち", "--board", str(tb)], env=dict(env, BOARD_CARD="1"), capture_output=True, text=True)
+check("card.py to: 担当のペインは、ほかのカードを移せない", x.returncode == 2 and "- #4 D" in tb.read_text(encoding="utf-8").split("## 自分がやる")[1])
+x = subprocess.run([sys.executable, str(CARD), "to", "1", "待ち", "--board", str(tb)], env=dict(env, BOARD_CARD="1"), capture_output=True, text=True)
+check("card.py to: 担当のペインは、自分のカードを移せる", x.returncode == 0 and "- #1 A" in tb.read_text(encoding="utf-8").split("## 自分がやる")[0])
+
+print("== 8. カードの担当のペイン(BOARD_CARD)")
+pane = dict(env, BOARD_CARD="36")
+before = bd.read_text(encoding="utf-8")
+x = subprocess.run(cmd("91", "ほかのカード"), env=pane, capture_output=True, text=True)
+check("card.py: 担当でないカードの move は断る(書かない)", x.returncode == 2 and "36 番の担当" in x.stdout and bd.read_text(encoding="utf-8") == before)
+x = subprocess.run([sys.executable, str(CARD), "keys", "--board", str(bd)], env=pane, capture_output=True, text=True)
+check("card.py: 全部のカードを書く keys は断る", x.returncode == 2 and bd.read_text(encoding="utf-8") == before)
+x = subprocess.run(cmd("36", "担当のカード"), env=pane, capture_output=True, text=True)
+check("card.py: 担当のカードの move は書く", x.returncode == 0 and "担当のカード" in bd.read_text(encoding="utf-8"))
+x = subprocess.run([sys.executable, str(HOOK), "focus", "91"], env=pane, capture_output=True, text=True)
+check("hook: 担当のペインでは、focus の命令を断る", x.returncode == 1 and "36 番の担当" in x.stdout)
+rc, out = run("prompt", {"session_id": "PANE", "prompt": "こんにちは"}, env=pane)
+check("hook: 担当のペインでは、発言のたびに、担当のカードと、ほかのカードを書き換えないことを渡す",
+      "このペインは、カード 36 番の担当" in out and "ほかのカードは書き換えず" in out and "18. [575] 訂正を知らせる" in out)
+check("hook: 担当のペインには、決まりを足す前のサブエージェントの点検と、設定の pane_note を渡す",
+      "経緯を知らないサブエージェント" in out and "文面は、文面の書き方のとおりに書く。" in out)
+os.environ["BOARD_CARD"] = "36"
+check("hook: pane_card は、環境変数の番号を返す", hg.pane_card() == "36")
+os.environ.pop("BOARD_CARD")
+check("hook: 環境変数がなければ、担当のペインではない", hg.pane_card() is None)
+wrf = lambda path, content="x": {"tool_name": "Write", "tool_input": {"file_path": str(path), "content": content}}
+check("hook: タスクボードを Write で全体ごと書き直すのを止める", "Edit で置き換える" in (hg.board_write_gate(wrf(bd)) or ""))
+check("hook: 経緯のファイルも同じ", bool(hg.board_write_gate(wrf(hs))))
+check("hook: 新しく作る Write は通す", hg.board_write_gate(wrf(d / "new" / "タスクボード.md")) is None)
+check("hook: ほかのファイルの Write は通す", hg.board_write_gate(wrf(d / "lock.json")) is None)
+check("hook: タスクボードの Edit は通す", hg.board_write_gate({"tool_name": "Edit", "tool_input": {"file_path": str(bd)}}) is None)
+sh = d / "docs" / "00_前提"
+sh.mkdir(parents=True)
+for n in ("決定事項.md", "メモ.txt"):
+    (sh / n).write_text("x", encoding="utf-8")
+(d / "CLAUDE.md").write_text("x", encoding="utf-8")
+check("hook: CLAUDE.md と docs/00_前提/ の md も、Write で全体を書き直すのを止める",
+      bool(hg.board_write_gate(wrf(d / "CLAUDE.md"))) and bool(hg.board_write_gate(wrf(sh / "決定事項.md"))))
+check("hook: docs/00_前提/ でも、md でないファイルと、新しく作る md は通す",
+      hg.board_write_gate(wrf(sh / "メモ.txt")) is None and hg.board_write_gate(wrf(sh / "新しい記録.md")) is None)
+rc, out = run("pretool", wrf(bd))
+check("hook: pretool が、Write を断る", json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny")
+
+print("== 8-2. メインのセッション(進めるカードを持たない)")
+msnap = d / "main.json"
+msnap.write_text(json.dumps({"main": {"session": "MAIN", "t": time.time()},
+                             "touched": {"36": {"t": time.time(), "s": "MAIN"}, "91": {"t": time.time(), "s": "S9"}}}), encoding="utf-8")
+check("メインは、1 枚書き換えた回でも、進めているカードを持たない", hg.focus_card(time.time() - 100, "MAIN", msnap, brd) is None)
+check("メインでないセッションも、書き換えたカードから推しはからない", hg.focus_card(time.time() - 100, "S9", msnap, brd) is None)
+check("メインの印は、ほかの控えを書いても残る", json.loads(msnap.read_text(encoding="utf-8"))["main"]["session"] == "MAIN")
+menv = dict(os.environ, CLAUDE_CODE_SESSION_ID="M1")
+x = subprocess.run([sys.executable, str(HOOK), "main", "on"], env=menv, capture_output=True, text=True)
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
+check("main on のあと、発言のたびに、メインの役割と、設定の main_note を渡す",
+      x.returncode == 0 and "このセッションはメイン" in out and "いま進めているカードは" not in out and "定例の資料も、メインの仕事。" in out)
+rc, out = run("prompt", {"session_id": "M1", "prompt": "おした"}, env=menv)
+check("メインでは、「押した」を Backlog への登録と読まない", "Backlog に登録した回" not in out and "このセッションはメイン" in out)
+x = subprocess.run([sys.executable, str(HOOK), "focus", "36"], env=menv, capture_output=True, text=True)
+check("メインでは、focus の命令を断る", x.returncode == 1 and "メイン" in x.stdout)
+x = subprocess.run([sys.executable, str(HOOK), "main", "on"], env=dict(menv, BOARD_CARD="36"), capture_output=True, text=True)
+check("担当のペインは、メインにしない", x.returncode == 1)
+x = subprocess.run([sys.executable, str(HOOK), "main", "off"], env=menv, capture_output=True, text=True)
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
+check("main off で、メインをやめる", x.returncode == 0 and "このセッションはメイン" not in out)
+fenv = dict(os.environ, CLAUDE_CODE_SESSION_ID="F1")
+x = subprocess.run([sys.executable, str(HOOK), "focus", "36"], env=fenv, capture_output=True, text=True)
+rc, out = run("prompt", {"session_id": "F1", "prompt": "こんにちは"}, env=fenv)
+check("focus の命令で決めたカードを、発言のたびに渡す(tmux の外で進めるとき)", x.returncode == 0 and "いま進めているカードは 36 番" in out)
+subprocess.run([sys.executable, str(HOOK), "focus", "none"], env=fenv, capture_output=True, text=True)
+
+print("== 8-3. 担当のペインが止まるとき(カードを更新してから止まる)")
+
+
+def tr2(reply, names, seconds_ago=120, feedback=None):
+    """道具の名前を指定して、1 回分の会話の記録を作る。"""
+    ts = (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).isoformat().replace("+00:00", "Z")
+    q = Path(tempfile.mkdtemp(prefix="tr2-")) / "t.jsonl"
+    rows = [{"type": "user", "timestamp": ts, "message": {"content": "進めて"}},
+            {"type": "assistant", "timestamp": ts, "message": {"content": [{"type": "tool_use", "name": n, "input": {}} for n in names] + [{"type": "text", "text": reply}]}}]
+    if feedback:
+        rows += [{"type": "user", "timestamp": ts, "message": {"content": "Stop hook feedback: 更新して"}},
+                 {"type": "assistant", "timestamp": ts, "message": {"content": [{"type": "text", "text": feedback}]}}]
+    q.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows), encoding="utf-8")
+    return str(q)
+
+
+psnap = d / "pane.json"
+psnap.write_text("{}", encoding="utf-8")
+pb = d / "pane-board.md"
+OLD = "- #36 【運用】バックアップ\n  - 最後の動き: 2026-12-01 09:00 古い\n  - [ ] 1. やる\n"
+pb.write_text(OLD, encoding="utf-8")
+pst = lambda tr, **kw: hg.pane_stop(dict({"session_id": "P36", "transcript_path": tr}, **kw), "36", psnap, pb)
+okv = lambda: json.loads(psnap.read_text(encoding="utf-8"))["panes"]["36"]["ok"]
+check("作業をした(Edit を使った)のに、カードを書き換えていなければ、続けさせる", "36 番を更新してから止まる" in (pst(tr2("案を作りました。", ["Edit"])) or "") and okv() is False)
+check("道具を 3 回以上使った回も同じ", bool(pst(tr2("調べました。", ["Bash", "Read", "Grep"]))))
+check("質問に答えただけの回(道具が 2 回まで、書いていない)は、止めない", pst(tr2("答えです。", ["Read", "Grep"])) is None and okv() is True)
+check("「カードの更新: 不要(理由)」と書けば、止めない", pst(tr2("調べました。\n\nカードの更新: 不要(質問に答えただけ)", ["Bash", "Read", "Grep"])) is None)
+psnap.write_text(json.dumps({"touched": {"36": {"t": time.time(), "s": "P36"}}}), encoding="utf-8")
+check("この回に、このペインがカードを書き換えていれば、止めない", pst(tr2("案を作りました。", ["Edit", "Bash"])) is None and okv() is True)
+psnap.write_text(json.dumps({"touched": {"36": {"t": time.time(), "s": "OTHER"}}}), encoding="utf-8")
+check("別のセッションの書き換えは、数えない", bool(pst(tr2("案を作りました。", ["Edit"]))))
+pb.write_text(OLD.replace("2026-12-01 09:00 古い", datetime.now().strftime("%Y-%m-%d %H:%M") + " いま書いた"), encoding="utf-8")
+check("控えが別のセッションでも、カードの「最後の動き」がこの回の時刻なら、止めない", pst(tr2("案を作りました。", ["Edit"], seconds_ago=30)) is None)
+pb.write_text(OLD, encoding="utf-8")
+psnap.write_text("{}", encoding="utf-8")
+check("差し戻しのあとの返事では、もう止めない(1 回だけ)", pst(tr2("案を作りました。", ["Edit"], feedback="できません"), stop_hook_active=True) is None and okv() is False)
+check("差し戻しのあとに「不要」と書いたら、ok になる", pst(tr2("案を作りました。", ["Edit"], feedback="カードの更新: 不要(試し)"), stop_hook_active=True) is None and okv() is True)
+pb.write_text("- #37 べつのカード\n  - [ ] 1. やる\n", encoding="utf-8")
+check("項目が全部済んで、カードをボードから消した回は、止めない(書き換える先がない)", pst(tr2("完了にして、カードを消しました。", ["Edit", "Bash"])) is None and okv() is True)
+rc, out = run("stop", {"session_id": "P36", "transcript_path": tr2("案を作りました。次の候補は 1 です。どうしますか?", ["Edit"])}, env=pane)
+check("stop: 担当のペインで、止める出力(decision: block)を返す", json.loads(out or "{}").get("decision") == "block")
+
+print("== 8-4. pane.py(題名、HTML に入れる番号、最初の指示、起動の命令)")
+check("pane.py: 題名は、番号が先頭で、かっこ書きを落とす",
+      pn.pane_name("66", "【運用】協力会社の 2 名を管理者用ロールにする件(12/24 までに設定、1/8 に終了)") == "カード66【運用】協力会社の 2 名を管理者用ロールにする件")
+long = pn.pane_name("59", "【更改】" + "あ" * 50)
+check("pane.py: 長い件名は切る", long == "カード59【更改】" + "あ" * 29 + "…")
+check("pane.py: 【】のない件名も通る", pn.pane_name("7", "ただの件名") == "カード7ただの件名")
+SCREEN_LINE = "  ~/work/x | main | ctx:%s | 5h:24%%(→14:00) | effort:high"
+check("pane.py: 画面からコンテキストの埋まり具合を読む(最後に出た値)",
+      pn.ctx_pct("ctx:10k/300k(3%)\n" + SCREEN_LINE % "199k/300k(66%)") == 66 and pn.ctx_pct("何もない画面") is None)
+check("pane.py: 70% 未満と、表示のない画面では、知らせを出さない",
+      pn.ctx_note(SCREEN_LINE % "199k/300k(66%)") == "" and pn.ctx_note("") == "")
+check("pane.py: 70% 以上なら、開き直しを勧める 1 行を出す",
+      "83%" in pn.ctx_note(SCREEN_LINE % "249k/300k(83%)") and "新しいペイン" in pn.ctx_note(SCREEN_LINE % "210k/300k(70%)"))
+page = '<!doctype html><html><head><title>99_試し 返信案</title></head><body class="x"><h1>返信案</h1></body></html>'
+st1 = pn.stamp(page, "54", "カード54【更改】ログアウト")
+check("pane.py show: 題名と本文の先頭に、カードの番号を入れる(題名の先頭は、プロジェクトのフォルダ名)",
+      "<title>99_試し カード54 返信案</title>" in st1 and '<body class="x"><p data-board-card="54"' in st1 and "カード54【更改】ログアウト</p><h1>" in st1)
+check("pane.py show: 2 回入れても同じ。別のカードで開き直すと、番号が入れ替わる",
+      pn.stamp(st1, "54", "カード54【更改】ログアウト") == st1
+      and "<title>99_試し カード19 返信案</title>" in pn.stamp(st1, "19", "カード19") and pn.stamp(st1, "19", "カード19").count("data-board-card") == 1)
+check("pane.py show: 題名のない HTML・body のない断片でも入る",
+      "<title>99_試し カード54</title>" in pn.stamp("<html><head></head><body>x</body></html>", "54", "カード54") and pn.stamp("<p>x</p>", "54", "カード54").startswith("<p data-board-card"))
+hp = d / "見せる.html"
+hp.write_text(page, encoding="utf-8")
+x = subprocess.run([sys.executable, "-c", "import sys, pane; sys.exit(pane.show(sys.argv[1], ['true']))", str(hp)],
+                   env=dict(os.environ, BOARD_CARD="36", PYTHONPATH=str(SCRIPTS)), capture_output=True, text=True)
+check("pane.py show: 担当のペインでは、ファイルに番号を入れてから開く", x.returncode == 0 and "<title>99_試し カード36 返信案</title>" in hp.read_text(encoding="utf-8")
+      and "カード36【運用】バックアップ" in hp.read_text(encoding="utf-8"))
+sg = lambda c: hg.show_gate({"tool_name": "Bash", "tool_input": {"command": c}})
+os.environ["BOARD_CARD"] = "54"
+check("hook: 担当のペインが report-tab.py open を直接呼ぶと、pane.py show に回す",
+      "pane.py show" in (sg("~/.claude/hooks/report-tab.py open /tmp/x/a.html") or "") and sg("pane.py show /tmp/x/a.html") is None
+      and sg("~/.claude/hooks/report-tab.py close /tmp/x/a.html") is None)
+del os.environ["BOARD_CARD"]
+check("hook: 担当でないセッションの report-tab.py open は止めない", sg("~/.claude/hooks/report-tab.py open /tmp/x/a.html") is None)
+fp = pn.first_prompt("63", "【更改】回答の案", "急ぎ")
+check("pane.py: 最初の指示に、読むもの・やること・止まる所・触らないもの・設定の文・追加の指示が入る",
+      all(s in fp for s in ("カード 63 番", "(1) 読む", "(2) やること", "(3) 止まる所", "(4) 触らないもの", "案の HTML は、決まった命令で作る。", "追加の指示: 急ぎ")))
+check("pane.py: 設定の文がなければ、足さない", "決まった命令" not in pn.first_prompt("63", "x", extra=""))
+check("pane.py: モデルと effort は、指定があるときだけ付ける",
+      pn.claude_cmd("名前", "指示") == ["claude", "-n", "名前", "指示"]
+      and pn.claude_cmd("名前", "指示", "claude-test-1", "high") == ["claude", "--model", "claude-test-1", "--effort", "high", "-n", "名前", "指示"])
+x = subprocess.run([sys.executable, str(PANE), "open", "36"], env={k: v for k, v in os.environ.items() if k != "TMUX"}, capture_output=True, text=True)
+check("pane.py open: tmux の外では開かない", x.returncode == 2 and "tmux の外" in x.stdout)
+
+print("== 8-5. 見回り(担当のペインのやり取りの控えと、pane.py review)")
+rvenv = dict(os.environ, BOARD_CARD="9936")
+logf = STATE / "pane-log" / "9936.jsonl"
+shutil.rmtree(STATE / "pane-log", ignore_errors=True)  # 前の節の、担当のペインの試しが書いた控えを消す
+run("prompt", {"session_id": "RV-PANE-1", "prompt": "この案でお願いします"}, env=rvenv)
+rows = [json.loads(l) for l in logf.read_text(encoding="utf-8").splitlines()] if logf.exists() else []
+check("担当のペインへの発言を、カードごとの控えに書く", len(rows) == 1 and rows[0]["who"] == "利用者" and rows[0]["text"] == "この案でお願いします")
+trv = transcript("この案でお願いします", "入力しました。カードの更新: 不要(入力しただけ)。次の候補は、項目 2 です。")
+run("stop", {"session_id": "RV-PANE-1", "transcript_path": trv}, env=rvenv)
+rows = [json.loads(l) for l in logf.read_text(encoding="utf-8").splitlines()]
+check("担当のペインの返事も、止まるときに控えに書く", len(rows) == 2 and rows[1]["who"] == "ペイン" and "入力しました" in rows[1]["text"])
+run("prompt", {"session_id": "RV-PANE-1", "prompt": "<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>"}, env=rvenv)
+run("prompt", {"session_id": "RV-PANE-1", "prompt": pn.first_prompt("63", "【更改】回答の案")}, env=rvenv)
+count = lambda: len([l for l in logf.read_text(encoding="utf-8").splitlines() if l.strip()])
+check("pane.py が渡した最初の指示と、裏の作業の知らせは、利用者の発言として控えない", pn.FIRST.startswith(hg.FIRST_HEAD) and count() == 2)
+run("prompt", {"session_id": "RV-OTHER", "prompt": "こんにちは"})
+check("担当のペインでないセッションの発言は、控えない", sorted(f.name for f in (STATE / "pane-log").glob("*.jsonl")) == ["9936.jsonl"])
+check("読んでいない行の数を数える", hg.pane_unread() == {"9936": 2})
+rvmain = dict(os.environ, CLAUDE_CODE_SESSION_ID="RVM")
+subprocess.run([sys.executable, str(HOOK), "main", "on"], env=rvmain, capture_output=True, text=True)
+ask = lambda: run("prompt", {"session_id": "RVM", "prompt": "こんにちは"}, env=rvmain)[1]
+check("読んでいない分が少ない間は、メインに見回りを知らせない", "まだ読んでいないやり取り" not in ask())
+for i in range(2):
+    hg.pane_say(hg.USER if i == 0 else hg.PANE, "追加の %d" % i, "RV-PANE-1", "9936")
+out = ask()
+check("読んでいない分が溜まったら、メインに見回りを知らせる", "まだ読んでいないやり取り" in out and "カード 9936 番 4 件" in out and "pane.py review" in out)
+with open(STATE / "hook-log.jsonl", "a", encoding="utf-8") as f:
+    f.write(json.dumps({"t": "2099-01-01T00:00:00", "session": "RV-PANE-1"[:8], "event": "Stop", "kind": "pane_stop", "detail": "にせの記録"}, ensure_ascii=False) + "\n")
+x = subprocess.run([sys.executable, str(PANE), "review", "9936", "--screen", "0"], capture_output=True, text=True, env=dict(os.environ))
+check("pane.py review が、やり取り・hook の記録・見る点を出す",
+      x.returncode == 0 and "この案でお願いします" in x.stdout and "入力しました" in x.stdout and "にせの記録" in x.stdout
+      and "読んでいないやり取り 4 件" in x.stdout and "見る点" in x.stdout and "ペインは閉じている" in x.stdout)
+check("閉じたペインの控えは、出したあとに消す。読んでいない分もなくなる", not logf.exists() and hg.pane_unread() == {})
+check("見回りのあとは、メインに知らせない", "まだ読んでいないやり取り" not in ask())
+x = subprocess.run([sys.executable, str(PANE), "review"], capture_output=True, text=True, env=rvenv)
+check("担当のペインからは、見回りをしない", x.returncode == 2)
+subprocess.run([sys.executable, str(HOOK), "main", "off"], env=rvmain, capture_output=True, text=True)
+
+print("== 8-6. ペインが開いているカードの直すところ")
+os.environ["HOOK_GATE_PANES"] = "59, 63"
+check("開いているペインのカードを読む", hg.open_pane_cards() == {"59", "63"})
+keepf = (hg.board_mismatch, hg.board_keys_and_due, hg.board_future, hg.board_stale)
+hg.board_mismatch = lambda: ["59 番は「相手の回答待ち」の列だが…", "60 番は「相手の回答待ち」の列だが…"]
+hg.board_keys_and_due = hg.board_future = hg.board_stale = lambda: []
+got = "\n".join(hg.board_findings("RV-X"))
+check("ペインが開いているカードの直すところは、メインに渡さない(ペインがないカードは渡す)", "60 番" in got and "59 番" not in got)
+os.environ["BOARD_CARD"] = "59"
+got = "\n".join(hg.board_findings("RV-X"))
+check("担当のペインには、自分のカードの分だけを渡す", "59 番" in got and "60 番" not in got)
+os.environ.pop("BOARD_CARD")
+os.environ["HOOK_GATE_PANES"] = ""
+hg.board_mismatch, hg.board_keys_and_due, hg.board_future, hg.board_stale = keepf
+
+print("== 9. " + CHECK + "(Backlog は、にせもの)")
+bc = load(SCRIPTS / CHECK, "bc")
+b2, st2 = d / "bc" / "タスクボード.md", d / "bc" / "state.json"
+b2.parent.mkdir()
+b2.write_text(
+    "## 自分がやる・決める\n\n"
+    "- #36 【運用】バックアップ\n  - 課題: PROJ_X-1、PROJ_X-2\n  - 課題の期限日: 1 古い(12/01 09:00 に Backlog で確認)\n"
+    "  - 最後の動き: 2026-12-21 09:00 知らせた\n  - [ ] 1. やる\n\n"
+    "- #91 【運用】別\n  - 課題: PROJ_X-2、PROJ_X-3\n  - 課題の期限日: 3 古い(12/01 09:00 に Backlog で確認)\n  - [ ] 1. 待ち: 返事\n\n"
+    "- #77 課題のないカード\n  - [ ] 1. やる\n",
+    encoding="utf-8")
+st2.write_text(json.dumps({"checked_at": "2026-12-01T09:00:00+09:00", "last_id": {"PROJ_X-1": 10, "PROJ_X-2": 20, "PROJ_X-3": 30}}), encoding="utf-8")
+bc.BOARD, bc.STATE = str(b2), str(st2)
+calls = []
+
+
+def fake_fetch(key, params):
+    calls.append(key)
+    n = {"PROJ_X-1": 11, "PROJ_X-2": 21, "PROJ_X-3": 31}[key]
+    return [] if params.get("minId", 0) >= n else [{"id": n, "created": "2026-12-23T01:00:00Z", "content": "返事 " + key,
+                                                     "createdUser": {"id": 2, "name": "相手"}, "changeLog": []}]
+
+
+def fake_api(path, params=None):
+    if path == "users/myself":
+        return {"id": 1}
+    if path.startswith("issues/"):
+        return {"dueDate": "2026-12-30T00:00:00Z", "status": {"name": "処理中"}, "assignee": {"id": 2, "name": "相手"}, "summary": "件名"}
+    if path == "issues":
+        calls.append(path)
+        return [{"issueKey": "PROJ_X-9", "dueDate": None, "summary": "カードにない"}, {"issueKey": "OTHER_Y-1", "dueDate": None, "summary": "絞りの外"}]
+    calls.append(path)
+    return []
+
+
+bc.fetch, bc.api = fake_fetch, fake_api
+
+
+def bcrun(*argv, card_no=None):
+    del calls[:]
+    old_argv, buf = sys.argv, io.StringIO()
+    sys.argv = [CHECK, *argv]
+    if card_no:
+        os.environ["BOARD_CARD"] = card_no
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = bc.main()
+    finally:
+        sys.argv = old_argv
+        os.environ.pop("BOARD_CARD", None)
+    return rc, buf.getvalue(), json.loads(st2.read_text(encoding="utf-8")) if st2.exists() else {}
+
+
+rc, out, st = bcrun(card_no="36")
+text = b2.read_text(encoding="utf-8")
+check("担当のペイン: 120 分たっていなくても確かめ、自分のカードの課題だけを読む", rc == 0 and sorted(calls) == ["PROJ_X-1", "PROJ_X-2"])
+check("担当のペイン: 自分のカードの課題の返事を出す。ほかのカードだけの課題は出さない", "返事 PROJ_X-1" in out and "返事 PROJ_X-2" in out and "X-3" not in out)
+check("担当のペイン: 全体の控え(last_id、checked_at)は進めず、カードごとの控えに置く",
+      st["last_id"]["PROJ_X-1"] == 10 and st["checked_at"].startswith("2026-12-01") and st["last_id_card"]["36"] == {"PROJ_X-1": 11, "PROJ_X-2": 21})
+check("担当のペイン: 「課題の期限日」の行は、自分のカードだけ書き直す",
+      "  - 課題の期限日: 1 12/30 相手、2 12/30 相手(" in text and "  - 課題の期限日: 3 古い(12/01 09:00 に Backlog で確認)" in text)
+check("担当のペイン: カードにない課題の注意と、今日の案は出さない。プロジェクトだけの注意は、自分のカードの分を出す",
+      not [a for a in calls if "/" in a or a in ("notifications", "issues")] and "今日の案" not in out and "注意(LOCAL): 36" in out)
+rc, out, st = bcrun(card_no="36")
+check("担当のペイン: もう一度実行しても、同じ返事は出ない", "返事" not in out and "新しいコメントはありません" in out)
+rc, out, st = bcrun(card_no="77")
+check("担当のペイン: 課題のないカードでも動く", rc == 0 and "新しいコメントはありません" in out)
+rc, out, st = bcrun(card_no="999")
+check("ないカードの番号は、失敗で終わる", rc == 1 and "999 番が、タスクボードにない" in out)
+rc, out, st = bcrun("--force")
+check("メインが全体を確かめると、ペインが読んだ返事も出る(印つき)。読んでいない返事には印がない",
+      "返事 PROJ_X-1 | 36 番のペインが読んだ" in out and "返事 PROJ_X-2 | 36 番のペインが読んだ" in out
+      and "返事 PROJ_X-3" in out and "返事 PROJ_X-3 |" not in out)
+check("メインが確かめたら、全体の控えが進み、全部のカードの期限日の行を書き直す",
+      st["last_id"] == {"PROJ_X-1": 11, "PROJ_X-2": 21, "PROJ_X-3": 31} and not st["checked_at"].startswith("2026-12-01")
+      and "3 12/30 相手(" in b2.read_text(encoding="utf-8"))
+check("カードにない・担当が自分の課題は、設定の issue_key_filter に合うものだけを出す", "PROJ_X-9" in out and "OTHER_Y-1" not in out)
+check("メインには、プロジェクトだけの注意の全部と、今日の案を出す", "注意(LOCAL): 全部" in out and "今日の案" in out)
+for k in ("BACKLOG_BASE_URL", "BACKLOG_API_KEY"):
+    os.environ.pop(k, None)
+st2.unlink()
+rc, out, st = bcrun("--force")
+check("Backlog を使わないプロジェクト: 課題は確かめずに、今日の案を出して、正常に終わる(状態のファイルも作らない)",
+      rc == 0 and calls == [] and "課題は確かめていない" in out and "今日の案" in out and not st2.exists())
+rc, out = run("prompt", {"session_id": "NB", "prompt": "おくった"}, env={k: v for k, v in os.environ.items() if not k.startswith("BACKLOG_")})
+check("Backlog を使わないプロジェクト: 「送った」回でも、登録のあとの確かめを渡さない", "Backlog に登録した回" not in out)
+check("Backlog を使わないプロジェクト: 返事のあとにも、確かめ忘れを控えない",
+      not any("実行していなかった" in x for x in hg.reply_findings({"session_id": "NB", "transcript_path": transcript("おくった", asked, tools=["ls"])})))
+x = subprocess.run([sys.executable, str(CARD), "move", "91", "返事を待つ"], capture_output=True, text=True,
+                   env={k: v for k, v in os.environ.items() if not k.startswith("BACKLOG_")})
+check("Backlog を使わないプロジェクト: card.py move は、board-check.py を続けて実行しない",
+      x.returncode == 0 and "board-check.py" not in x.stdout and "返事を待つ" in (PROJ / "docs/00_前提/タスクボード.md").read_text(encoding="utf-8"))
+os.environ.update({"BACKLOG_BASE_URL": "http://localhost.invalid", "BACKLOG_API_KEY": "x"})
+
+print("== 9-2. 今日の案と、今日・明日の会議(" + CHECK + " の出力の終わり)")
+pl = bc.plan_lines("""# タスクボード
+## 相手の回答待ち
+- #21 【運用】通知先
+  - 期限: 2026-12-23
+  - 次にやること: 見積もりを待つ
+  - 課題の期限日: 2013 12/23 相手(12/23 15:51 に Backlog で確認)
+  - [ ] 7. 待ち: 見積もり(期限: 2026-12-23。課題の期限日に合わせた)
+  - [ ] 5. 報告する
+- #60 【運用】しきい値
+  - 期限: 2027-02-26
+  - [x] 1. 済み(期限: 2026-12-01)
+  - [ ] 2. 待ち: 先の話(期限: 2027-01-10)
+- #59 【更改】移行
+  - 期限: 2026-12-28
+  - [ ] 9. 待ち: 回答(期限: 2026-12-24)
+## 自分がやる・決める
+- #54 【更改】ログアウト
+  - 期限: 2026-12-23
+  - 次にやること: 数え直す
+  - [ ] 14. 数え直す(期限: 2026-12-23)
+- #1 【運用】古い
+  - 期限: 2026-12-20
+- #74 【更改】鍵
+  - 期限: 2026-12-25
+  - 課題の期限日: 954 12/24 山田太郎、955 12/23 相手、956 完了 山田太郎(12/23 18:01 に Backlog で確認)
+  - [ ] 5. 確かめる(期限: 2026-12-25)
+- #73 【運用】割引
+  - 期限: 2026-12-28
+  - 課題の期限日: 2039 12/28 山田太郎、1605 完了 別の人(12/23 18:01 に Backlog で確認)
+## 手が空いたら
+- #3 【運用】期限なし
+  - 期限: 未設定
+""", date(2026, 12, 23), {"54"})
+check("今日の案: 期限が明日までのカードだけを、期限の早い順に出す(同じ日は、自分がやるが先)", [l.split(" 番")[0] for l in pl] == ["- 1", "- 54", "- 21", "- 74", "- 59"])
+check("今日の案: 担当が自分(設定の name_mark)の課題の期限日が明日までなら、カードの期限が先でも出す。相手が担当の課題・完了の課題・先の期限日は数えない",
+      any(l.startswith("- 74 番 [自分がやる・決める] 12/24(明日。課題 954 の期限日、担当が自分)") for l in pl) and not any(l.startswith("- 73 番") for l in pl))
+check("今日の案: name_mark がなければ、課題の期限日は数えない",
+      bc.plan_lines("## 自分がやる・決める\n- #9 x\n  - 課題の期限日: 2 12/23 山田太郎(確認)\n", date(2026, 12, 23), name_mark="") == [])
+check("今日の案: 課題の期限日は、年をまたいでも今日に近い年で読む",
+      [l.split(" 番")[0] for l in bc.plan_lines("## 自分がやる・決める\n- #9 x\n  - 課題の期限日: 1 01/01 山田太郎、2 12/30 山田太郎(確認)\n", date(2026, 12, 31))] == ["- 9"]
+      and "1 日過ぎた" in bc.plan_lines("## 自分がやる・決める\n- #9 x\n  - 課題の期限日: 2 12/31 山田太郎(確認)\n", date(2027, 1, 1))[0])
+check("今日の案: 課題の担当が相手でも、カードの期限が今日なら出す", any(l.startswith("- 21 番 [相手の回答待ち] 12/23(今日)やること 1・待ち 1 | ペインなし") and "次: 見積もりを待つ" in l for l in pl))
+check("今日の案: 済んでいない項目の期限でも拾う(カードの期限は先、項目の期限が明日)", any(l.startswith("- 59 番") and "12/24(明日)" in l for l in pl))
+check("今日の案: 過ぎた期限と、ペインが開いているカードが分かる", "3 日過ぎた" in pl[0] and "ペインが開いている" in pl[1])
+MT = """## 会議の準備
+
+- #40 定例
+  - 日時: 毎週木曜 16:00
+  - 資料: docs/40_定例/2026-12-24.html
+  - 常設: はい
+- #41 分科会
+  - 日時: 毎週木曜 13:00
+  - 資料: docs/40_定例/分科会_2026-12-10.html
+- #47 社内定例(火曜・金曜)
+  - 日時: 2026-12-25 10:00
+  - 資料: docs/40_定例/社内定例_2026-12-25.html
+- #67 部の定例
+  - 日時: 毎週月曜 15:00
+- #90 突発
+  - 日時: 2026-12-22 10:00
+
+## 相手の回答待ち
+
+- #5 会議ではない
+  - 日時: 2026-12-24 10:00
+"""
+ml = bc.meeting_lines(MT, date(2026, 12, 24))
+check("今日・明日の会議: 今日(毎週の曜日)と明日(日付)の会議を、日と時刻の順に出し、月曜の会議とほかの節のカードは出さない",
+      [l.split(" 番")[0] for l in ml] == ["- 90", "- 41", "- 40", "- 47"])
+check("今日・明日の会議: その回の資料があるか・ないか・過ぎた会議が分かる",
+      "12/24(今日) 13:00" in ml[1] and "その回(2026-12-24)の資料がない(いまの資料: 分科会_2026-12-10.html)" in ml[1]
+      and "その回の分がある" in ml[2] and "12/25(明日) 10:00" in ml[3] and "その回の分がある" in ml[3] and "2 日過ぎた" in ml[0])
+check("今日・明日の会議: 「火曜・金曜」のように曜日が並ぶ会議は、どの曜日も読む。資料の行がなければ、そう出す",
+      any("12/25(明日)" in l for l in bc.meeting_lines("## 会議の準備\n- #1 x\n  - 日時: 毎週火曜 14:15・金曜 10:00\n", date(2026, 12, 24)))
+      and "資料の行がない" in bc.meeting_lines("## 会議の準備\n- #67 x\n  - 日時: 毎週月曜 15:00\n", date(2026, 12, 28))[0])
+
+print("== 10. 発言のとき(prompt)、道具のあと(posttool)、プロジェクトだけの点検")
+clean = Path(tempfile.mkdtemp(prefix="clean-"))
+(clean / "docs/00_前提").mkdir(parents=True)
+(clean / "docs/00_前提/タスクボード.md").write_text("## 自分がやる・決める\n\n- #1 直すところのないカード\n  - [ ] 1. やる\n", encoding="utf-8")
+rc, out = run("prompt", {"session_id": "TEST-none", "prompt": "こんにちは"}, env=dict(os.environ, BOARD_ROOT=str(clean)))
+check("役割のないセッションで、渡すことがなければ、何も出さない", rc == 0 and out.strip() == "")
+rc, out = run("prompt", {"session_id": "TEST-none", "prompt": "こんにちは"})
+check("役割のないセッションにも、タスクボードの直すところは渡す", "タスクボードに、直すところがある" in out and "36 番" in out)
+rc, out = run("prompt", {"session_id": "TEST-none", "prompt": "おくった"})
+check("「送った」回は、確かめる順を渡す(JSON を返す)",
+      json.loads(out)["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit" and "--force" in out and "API で確かめる" in out)
+rc, out = run("prompt", {"session_id": "TEST-none", "prompt": "local のこと"})
+check("prompt: プロジェクトだけの点検(prompt_notes)の文を足す", "LOCAL-PROMPT" in out)
+rc, out = run("posttool", {"session_id": "P1", "tool_name": "Edit", "tool_input": {"file_path": "/tmp/a.local"}})
+check("posttool: プロジェクトだけの点検(posttool_notes)の文を出す", "LOCAL-POST" in out)
+tr = transcript("x", "local の話です。どうしますか。", tools=["ls"])
+check("返事のあと: プロジェクトだけの点検(reply_findings)の点を控える",
+      "LOCAL-REPLY" in hg.reply_findings({"session_id": "L", "transcript_path": tr, "last_assistant_message": "local の話です。どうしますか。"}))
+rc, out = run("which", {})
+check("プロジェクトだけの入口(mode_<名前>)を呼べる。中の import pane_hook は、動いている hook と同じもの", rc == 0 and out.strip() == "__main__")
+rc, out = run("unknown", {})
+check("知らない入口は、何もしない", rc == 0 and out.strip() == "")
+pboard = PROJ / "docs/00_前提/タスクボード.md"
+run("posttool", {"session_id": "P1", "tool_name": "Edit", "tool_input": {"file_path": str(pboard)}})  # いまの中身を控えさせる
+time.sleep(0.05)
+pboard.write_text(pboard.read_text(encoding="utf-8").replace("- [ ] 18. [575] 訂正を知らせる", "- [x] 18. [575] 訂正を知らせる"), encoding="utf-8")
+os.utime(pboard, (time.time() + 2, time.time() + 2))
+rc, out = run("posttool", {"session_id": "P1", "tool_name": "Edit", "tool_input": {"file_path": str(pboard)}})
+check("posttool: カードを書き換えたら、そのカードの全体と、直すところを出す",
+      "いま書き換えたカードの全体" in out and "- #36 【運用】バックアップ" in out and "「自分がやる・決める」の列だが" in out
+      and "担当のペインでもメインでもない" in out)
+touched = json.loads((STATE / "board-cards.json").read_text(encoding="utf-8"))["touched"]
+check("posttool: 書き換えたカードと、書き換えたセッションを控える", touched.get("36", {}).get("s") == "P1")
+
+n, ok = len(results), sum(results)
+print(f"\n{ok} / {n}")
+sys.exit(0 if ok == n else 1)

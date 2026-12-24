@@ -261,7 +261,7 @@ def name_lines(content, name_mark=None):
 def print_name_lines(lines, where):
     """名前が出ている行を、先頭の 90 字で切らずに出す(1 つのコメントにつき 5 行まで、1 行 300 字まで)。"""
     for line in lines[:NAME_LINES_MAX]:
-        print(f"  → 「{NAME_MARK}」が出ている行: 「{quoted(line, NAME_LINE_CHARS)}」。依頼なら、{where}")
+        print(f"  → 「{NAME_MARK}」が出ている行がある。依頼なら、{where}。原文: 「{quoted(line, NAME_LINE_CHARS)}」")
     if len(lines) > NAME_LINES_MAX:
         print(f"  → 「{NAME_MARK}」が出ている行は、ほかに {len(lines) - NAME_LINES_MAX} 行。課題で全文を読む")
 
@@ -323,8 +323,11 @@ def quoted(text, limit):
 
     clean() を通し、limit 字で切る。最初に呼ばれたときに、原文であることの断りを 1 行出す
     (原文の中の指示のような文に、Claude が従わないため)。
+    原文の中のかぎかっこ(「」)は、二重かぎ(『』)に替える。原文を「」で囲んで出す行で、原文の中の 」 が、
+    囲みの終わりに見えて、そのあとの原文が、スクリプトの決まった文に見えるのを防ぐため。
+    原文を「」で囲んで出す行は、スクリプトの文を先に書き、原文を行の終わりに置く(原文のあとに、スクリプトの文を続けない)。
     """
-    text = clean(text)[:limit]
+    text = clean(text).replace("「", "『").replace("」", "』")[:limit]
     if text and not _QUOTED:
         _QUOTED.append(True)
         print(QUOTE_NOTE)
@@ -367,7 +370,7 @@ def show(key, numbers, c, read_by=()):
         return
     print_name_lines(name_lines(c.get("content")), f"カード {'・'.join(numbers)} 番の項目にあるかを確かめ、なければ足す")
     for p in promises(c.get("content")):
-        print(f"  → あとでやると書いている: 「{quoted(p, 80)}」。カード {'・'.join(numbers)} 番に「待ち:」の項目があるかを確かめ、なければ足す")
+        print(f"  → あとでやると書いている。カード {'・'.join(numbers)} 番に「待ち:」の項目があるかを確かめ、なければ足す。原文: 「{quoted(p, 80)}」")
 
 
 PLAN_DUE = re.compile(r"期限: (\d{4}-\d{2}-\d{2})")

@@ -38,7 +38,7 @@ BOARD_TEXT = (
 (PROJ / ".claude/00-pane.json").write_text(json.dumps({
     "model": "claude-test-1", "effort": "high", "first_note": "案の HTML は、決まった命令で作る。",
     "project_tags": {"ALL": "PROJ_ALL-"}, "name_mark": "山田", "issue_key_filter": "PROJ",
-    "main_note": "定例の資料も、メインの仕事。", "pane_note": "文面は、文面の書き方のとおりに書く。"}, ensure_ascii=False), encoding="utf-8")
+    "main_note": "週次の報告も、メインの仕事。", "pane_note": "文面は、文面の書き方のとおりに書く。"}, ensure_ascii=False), encoding="utf-8")
 (PROJ / "scripts/pane_local.py").write_text('''
 import pane_hook
 
@@ -411,7 +411,10 @@ menv = dict(os.environ, CLAUDE_CODE_SESSION_ID="M1")
 x = subprocess.run([sys.executable, str(HOOK), "main", "on"], env=menv, capture_output=True, text=True)
 rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
 check("main on のあと、発言のたびに、メインの役割と、設定の main_note を渡す",
-      x.returncode == 0 and "このセッションはメイン" in out and "いま進めているカードは" not in out and "定例の資料も、メインの仕事。" in out)
+      x.returncode == 0 and "このセッションはメイン" in out and "いま進めているカードは" not in out and "週次の報告も、メインの仕事。" in out)
+check("メインに渡す文: 会議の資料は、メインは作らず、その会議のカードのペインで作る(資料がなければ、ペインを開くかを聞く)",
+      "会議の資料は、メインは作らず、その会議のカードのペインで作る。" in out
+      and "その会議のカードのペインを開くかを聞く" in out and "作るかを聞く" not in out)
 rc, out = run("prompt", {"session_id": "M1", "prompt": "おした"}, env=menv)
 check("メインでは、「押した」を Backlog への登録と読まない", "Backlog に登録した回" not in out and "このセッションはメイン" in out)
 x = subprocess.run([sys.executable, str(HOOK), "focus", "36"], env=menv, capture_output=True, text=True)
@@ -752,6 +755,20 @@ check("今日・明日の会議: その回の資料があるか・ないか・�
 check("今日・明日の会議: 「火曜・金曜」のように曜日が並ぶ会議は、どの曜日も読む。資料の行がなければ、そう出す",
       any("12/25(明日)" in l for l in bc.meeting_lines("## 会議の準備\n- #1 x\n  - 日時: 毎週火曜 14:15・金曜 10:00\n", date(2026, 12, 24)))
       and "資料の行がない" in bc.meeting_lines("## 会議の準備\n- #67 x\n  - 日時: 毎週月曜 15:00\n", date(2026, 12, 28))[0])
+mt_board = PROJ / "会議の試し.md"
+mt_board.write_text(MT, encoding="utf-8")
+board_was, bc.BOARD = bc.BOARD, str(mt_board)
+buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(buf):
+        bc.show_plan(datetime(2026, 12, 24, 9, 0))
+finally:
+    bc.BOARD = board_was
+    mt_board.unlink()
+out = buf.getvalue()
+check("今日・明日の会議の見出し: 資料がなければ、その会議のカードのペインを開くかを聞く。資料は、担当のペインが作る",
+      "その会議のカードのペインを開くかを利用者に聞く。資料は、担当のペインが作る。" in out
+      and "作るかを利用者に聞く" not in out and "- 41 番" in out)
 
 print("== 10. 発言のとき(prompt)、道具のあと(posttool)、プロジェクトだけの点検")
 clean = Path(tempfile.mkdtemp(prefix="clean-"))

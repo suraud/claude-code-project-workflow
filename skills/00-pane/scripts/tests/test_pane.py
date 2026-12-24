@@ -77,6 +77,7 @@ sys.path.insert(0, str(SCRIPTS))
 import card  # noqa: E402
 import pane as pn  # noqa: E402
 import pane_hook as hg  # noqa: E402
+import common as common_mod  # noqa: E402
 
 
 def load(path, name):
@@ -362,6 +363,66 @@ check("card.py to: 担当のペインは、ほかのカードを移せない", x
 x = subprocess.run([sys.executable, str(CARD), "to", "1", "待ち", "--board", str(tb)], env=dict(env, BOARD_CARD="1"), capture_output=True, text=True)
 check("card.py to: 担当のペインは、自分のカードを移せる", x.returncode == 0 and "- #1 A" in tb.read_text(encoding="utf-8").split("## 自分がやる")[0])
 
+print("== 7-4. 「対応中」の節(ペインを開くと移り、閉じると戻る)")
+DOING_SRC = ("# タスクボード\n\n次の番号: 9\n\n## 相手の回答待ち\n\n- #1 A\n  - 期限: 2026-12-25\n  - [ ] 1. やる\n- #2 B\n  - [ ] 1. 待ち: 返事\n\n"
+             "## 自分がやる・決める\n\n- #4 D\n  - [x] 1. 済み\n  - [ ] 2. [確認] 待ち: 返事\n\n## Claude からの質問\n\n- #6 Q\n\n"
+             "## 手が空いたら\n\n- #5 E\n  - [ ] 1. 待ち: 先の話\n\n## 会議の準備\n\n- #7 定例\n  - 日時: 2026-12-24 13:00\n")
+dg = d / "対応中.md"
+dg.write_text(DOING_SRC, encoding="utf-8")
+body = lambda: dg.read_text(encoding="utf-8")
+ls = DOING_SRC.split("\n")
+said = card.enter(ls, "1")
+check("対応中へ移す: 節がなければ、最初の節の前に作り、カードを移して、もとの節の名前を「戻る先」に書く",
+      "「相手の回答待ち」から「対応中」へ移した" in said
+      and "\n".join(ls).startswith("# タスクボード\n\n次の番号: 9\n\n## 対応中\n\n- #1 A\n  - 戻る先: 相手の回答待ち\n  - 期限: 2026-12-25\n  - [ ] 1. やる\n\n## 相手の回答待ち\n\n- #2 B\n"))
+check("対応中へ移す: もう「対応中」にあるカードと、ないカードは、何もしない",
+      card.enter(ls, "1") is None and card.enter(ls, "99") is None and card.leave(ls, "2") is None)
+dg.write_text("\n".join(ls), encoding="utf-8")
+before = body()
+with contextlib.redirect_stdout(io.StringIO()) as o:
+    rc = card.to("1", "手が空いたら", dg)
+check("card.py to: 「対応中」のカードは、節を動かさず、「戻る先」を書き換える",
+      rc == 0 and "戻る先を「手が空いたら」にした" in o.getvalue() and body() == before.replace("戻る先: 相手の回答待ち", "戻る先: 手が空いたら"))
+with contextlib.redirect_stdout(io.StringIO()):
+    card.to("1", "待ち", dg)
+check("対応中から戻す: 戻る先が「回答待ち」でも、済んでいない先頭の項目が「待ち:」でなければ、「やる」へ戻し、「戻る先」の行を消す",
+      card.sync(dg, set()) == ["カード 1 番を、「対応中」から「自分がやる・決める」へ戻した(担当のペインが閉じた)"]
+      and "## 自分がやる・決める\n\n- #1 A\n  - 期限: 2026-12-25\n  - [ ] 1. やる\n- #4 D\n" in body() and "戻る先" not in body()
+      and sorted(l for l in body().split("\n") if l) == sorted([l for l in DOING_SRC.split("\n") if l] + ["## 対応中"]))
+dg.write_text(DOING_SRC, encoding="utf-8")
+out1 = card.sync(dg, {"4", "5", "6", "7", "88"})
+mid = body()
+check("合わせる(sync): ペインが開いているカードを、番号の順に「対応中」へ移す。ないカードは飛ばす。2 回目は、何も書かない",
+      len(out1) == 4 and [l for l in mid.split("## 相手の回答待ち")[0].split("\n") if l.startswith("- #")] == ["- #7 定例", "- #6 Q", "- #5 E", "- #4 D"]
+      and common_mod.back_map(mid) == {"4": "自分がやる・決める", "5": "手が空いたら", "6": "Claude からの質問", "7": "会議の準備"}
+      and card.sync(dg, {"4", "5", "6", "7"}) == [] and body() == mid)
+out2 = card.sync(dg, {"6"})
+check("対応中から戻す: 「やる」のカードは、先頭の項目が「待ち:」なら「回答待ち」へ。「手が空いたら」と「会議の準備」は、項目にかかわらず、もとの節へ",
+      len(out2) == 3 and "## 相手の回答待ち\n\n- #4 D\n  - [x] 1. 済み\n  - [ ] 2. [確認] 待ち: 返事\n- #1 A\n" in body()
+      and "## 手が空いたら\n\n- #5 E\n  - [ ] 1. 待ち: 先の話\n" in body() and "## 会議の準備\n\n- #7 定例\n  - 日時: 2026-12-24 13:00\n" in body()
+      and common_mod.back_map(body()) == {"6": "Claude からの質問"})
+card.sync(dg, set())
+check("合わせる(sync): 全部のペインが閉じたら、「戻る先」の行は残らず、カードの行は、もとと同じ",
+      "戻る先" not in body() and "## Claude からの質問\n\n- #6 Q\n" in body()
+      and sorted(l for l in body().split("\n") if l) == sorted([l for l in DOING_SRC.split("\n") if l] + ["## 対応中"]))
+dg.write_text("# タスクボード\n\n## 対応中\n\n- #3 C\n  - 戻る先: なくなった節\n\n- #8 H\n\n## 自分がやる・決める\n", encoding="utf-8")
+card.sync(dg, set())
+check("対応中から戻す: 戻る先の節がない・「戻る先」の行がないカードは、「やる」へ戻す",
+      body() == "# タスクボード\n\n## 対応中\n\n## 自分がやる・決める\n\n- #8 H\n- #3 C\n")
+dg.write_text("# タスクボード\n\n## 自分がやる・決める\n\n- #1 A\n\n## 手が空いたら\n\n## 会議の準備\n", encoding="utf-8")
+with contextlib.redirect_stdout(io.StringIO()):
+    card.to("1", "手が空いたら", dg)
+check("card.py to: 空の節へ移しても、次の節との間に空行が残る",
+      body() == "# タスクボード\n\n## 自分がやる・決める\n\n## 手が空いたら\n\n- #1 A\n\n## 会議の準備\n")
+dg.write_text(DOING_SRC, encoding="utf-8")
+card.sync(dg, {"2", "7"})
+check("列と項目の食い違いの点検は、「対応中」のカードを見ない(戻すときに、項目で決めるため)",
+      [x.split(" 番")[0] for x in hg.board_mismatch(dg)] == ["1", "4"] and card.sync(dg, {"1", "4"}) and hg.board_mismatch(dg) == [])
+os.environ["HOOK_GATE_PANES"] = "2, 7"
+sure = common_mod.open_cards_sure()
+os.environ["HOOK_GATE_PANES"] = ""
+check("開いているペインの番号(分からないときと分ける版)は、試しのときは、環境変数から読む", sure == {"2", "7"} and common_mod.open_cards_sure() == set())
+
 print("== 8. カードの担当のペイン(BOARD_CARD)")
 pane = dict(env, BOARD_CARD="36")
 before = bd.read_text(encoding="utf-8")
@@ -415,6 +476,27 @@ check("main on のあと、発言のたびに、メインの役割と、設定�
 check("メインに渡す文: 会議の資料は、メインは作らず、その会議のカードのペインで作る(資料がなければ、ペインを開くかを聞く)",
       "会議の資料は、メインは作らず、その会議のカードのペインで作る。" in out
       and "その会議のカードのペインを開くかを聞く" in out and "作るかを聞く" not in out)
+pb = PROJ / "docs/00_前提/タスクボード.md"
+pb_was = pb.read_text(encoding="utf-8")
+with contextlib.redirect_stdout(io.StringIO()) as o:
+    pn.doing("92", True)
+check("pane.py: ペインを開いたら、カードを「対応中」の節へ移す",
+      "「対応中」へ移した" in o.getvalue() and list(common_mod.back_map(pb.read_text(encoding="utf-8"))) == ["92"])
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=dict(menv, HOOK_GATE_PANES="92"))
+check("メインの発言のとき: ペインが開いているカードが「対応中」にあれば、何も書き換えず、知らせない",
+      "合わせた" not in out and list(common_mod.back_map(pb.read_text(encoding="utf-8"))) == ["92"] and "「対応中」の節にある" in out)
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
+check("メインの発言のとき: ペインが閉じていたカードを、スクリプトが「対応中」から戻し、戻したことを渡す",
+      "「対応中」の節を、開いているペインに合わせた" in out and "カード 92 番を、「対応中」から" in out
+      and common_mod.back_map(pb.read_text(encoding="utf-8")) == {}
+      and sorted(l for l in pb.read_text(encoding="utf-8").split("\n") if l) == sorted([l for l in pb_was.split("\n") if l] + ["## 対応中"]))
+rc, out = run("prompt", {"session_id": "S-not-main", "prompt": "こんにちは"}, env=dict(os.environ, HOOK_GATE_PANES="92"))
+check("メインでないセッションの発言では、「対応中」の節を書き換えない", common_mod.back_map(pb.read_text(encoding="utf-8")) == {})
+with contextlib.redirect_stdout(io.StringIO()) as o:
+    pn.doing("92", True)
+    pn.doing("92", False)
+check("pane.py: ペインを閉じたら、カードを戻す", "へ戻した" in o.getvalue() and common_mod.back_map(pb.read_text(encoding="utf-8")) == {})
+pb.write_text(pb_was, encoding="utf-8")
 rc, out = run("prompt", {"session_id": "M1", "prompt": "おした"}, env=menv)
 check("メインでは、「押した」を Backlog への登録と読まない", "Backlog に登録した回" not in out and "このセッションはメイン" in out)
 x = subprocess.run([sys.executable, str(HOOK), "focus", "36"], env=menv, capture_output=True, text=True)
@@ -769,6 +851,13 @@ out = buf.getvalue()
 check("今日・明日の会議の見出し: 資料がなければ、その会議のカードのペインを開くかを聞く。資料は、担当のペインが作る",
       "その会議のカードのペインを開くかを利用者に聞く。資料は、担当のペインが作る。" in out
       and "作るかを利用者に聞く" not in out and "- 41 番" in out)
+dml = bc.meeting_lines("## 対応中\n- #41 分科会\n  - 戻る先: 会議の準備\n  - 日時: 2026-12-24 13:00\n- #9 会議ではない\n  - 戻る先: 自分がやる・決める\n  - 日時: 2026-12-24 10:00\n", date(2026, 12, 24))
+check("今日・明日の会議: 「対応中」の節にある会議のカード(戻る先が「会議の準備」)も出す。ほかのカードは出さない",
+      len(dml) == 1 and dml[0].startswith("- 41 番 12/24(今日) 13:00"))
+dpl = bc.plan_lines("## 対応中\n- #3 待ちのカード\n  - 戻る先: 相手の回答待ち\n  - 期限: 2026-12-24\n## 相手の回答待ち\n- #2 B\n  - 期限: 2026-12-24\n"
+                    "## 自分がやる・決める\n- #1 A\n  - 期限: 2026-12-24\n", date(2026, 12, 24), {"3"}, "")
+check("今日の案: 「対応中」のカードは、戻る先の節のカードとして並べ、節の名前に「対応中」と戻る先を出す",
+      [l.split(" 番")[0] for l in dpl] == ["- 1", "- 2", "- 3"] and "[対応中。戻る先: 相手の回答待ち]" in dpl[2] and "ペインが開いている" in dpl[2])
 
 print("== 10. 発言のとき(prompt)、道具のあと(posttool)、プロジェクトだけの点検")
 clean = Path(tempfile.mkdtemp(prefix="clean-"))

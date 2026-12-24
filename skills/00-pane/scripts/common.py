@@ -21,6 +21,8 @@ DOC = "~/.claude/skills/00-pane/pane.md"   # 進め方の文書
 BOARD_REL = Path("docs/00_前提/タスクボード.md")
 HISTORY_REL = Path("docs/00_前提/タスクボード_経緯.md")
 FIRST_HEAD = "このペインは、タスクボードのカード"  # pane.py が渡す最初の指示の書き出し(hook が、利用者の発言と見分ける)
+DOING = "対応中"   # 担当のペインが開いているカードを置く節の、見出しの語(pane.py open が移し、close が戻す)
+BACK = "戻る先"    # 「対応中」のカードが持つ行の名前。値は、もとの節の名前
 
 
 def find_root():
@@ -94,6 +96,50 @@ def open_cards():
     if fake is not None:
         return {x.strip() for x in fake.split(",") if x.strip()}
     return {p[0] for p in card_panes()}
+
+
+def open_cards_sure():
+    """open_cards と同じ。ただし、tmux の一覧を読めなかったときは None を返す。
+
+    ペインが「ない」のか、「分からない」のかを分ける。分からないときに「ない」と読むと、「対応中」のカードを、
+    ペインが開いているのに、全部もとの節へ戻してしまう。tmux のサーバーが動いていないときは、ペインは「ない」。
+    """
+    fake = os.environ.get("HOOK_GATE_PANES")
+    if fake is not None:
+        return {x.strip() for x in fake.split(",") if x.strip()}
+    try:
+        r = subprocess.run(["tmux", "list-panes", "-a", "-F", PANE_FORMAT], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return None
+    if r.returncode == 0:
+        return {p[0] for p in pick_panes(r.stdout)}
+    err = r.stderr or ""
+    if "no server running" in err or ("error connecting to" in err and "No such file or directory" in err):
+        return set()
+    return None
+
+
+def back_map(text):
+    """「対応中」の節にあるカードの、戻る先の節の名前。{番号: 名前}。「戻る先」の行がなければ、空の文字。
+
+    節を見る所(今日の案、今日・明日の会議)は、「対応中」のカードを、戻る先の節のカードとして扱う。
+    """
+    out, doing, cur = {}, False, None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            doing, cur = DOING in line, None
+            continue
+        if not doing:
+            continue
+        if line.startswith("- #"):
+            cur = line[3:].split(" ", 1)[0]
+            if cur.isdigit():
+                out[cur] = ""
+            else:
+                cur = None
+        elif cur and line.startswith("  - %s:" % BACK):
+            out[cur] = line.split(":", 1)[1].strip()
+    return out
 
 
 _LOCAL = []

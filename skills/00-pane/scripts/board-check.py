@@ -345,6 +345,7 @@ def plan_lines(text, today, panes=(), name_mark=None):
     """
     name_mark = NAME_MARK if name_mark is None else name_mark
     limit = today + timedelta(days=1)
+    back = common.back_map(text)   # 「対応中」の節のカードは、戻る先の節のカードとして並べる
     rows, sec, cur = [], "", None
     for line in text.splitlines():
         if line.startswith("## "):
@@ -352,7 +353,8 @@ def plan_lines(text, today, panes=(), name_mark=None):
             continue
         m = re.match(r"- #(\d+) (.*)", line)
         if m:
-            cur = {"no": m.group(1), "title": m.group(2), "sec": sec, "due": [], "do": 0, "wait": 0, "next": "", "issue": {}}
+            cur = {"no": m.group(1), "title": m.group(2), "sec": back.get(m.group(1)) or sec, "due": [], "do": 0, "wait": 0, "next": "", "issue": {}}
+            cur["label"] = "%s。戻る先: %s" % (common.DOING, cur["sec"]) if back.get(m.group(1)) else sec
             rows.append(cur)
             continue
         s = line.strip()
@@ -394,7 +396,7 @@ def plan_lines(text, today, panes=(), name_mark=None):
             when += f"。課題 {r['issue'][d]} の期限日、担当が自分"
         cut = lambda t, k: t if len(t) <= k else t[:k] + "…"
         pane = "ペインが開いている" if r["no"] in panes else "ペインなし"
-        out.append(f"- {r['no']} 番 [{r['sec']}] {d.month}/{d.day}({when})やること {r['do']}・待ち {r['wait']} | {pane} | "
+        out.append(f"- {r['no']} 番 [{r['label']}] {d.month}/{d.day}({when})やること {r['do']}・待ち {r['wait']} | {pane} | "
                    f"{cut(r['title'], 34)} | 次: {cut(r['next'], 90) or '(次にやることの行がない)'}")
     return out
 
@@ -405,11 +407,14 @@ WEEKDAYS = "月火水木金土日"
 def meeting_lines(text, today):
     """今日・明日の会議: 「会議の準備」の節のカードで、開催日が今日か明日のもの。
 
+    担当のペインが開いていて「対応中」の節にある会議のカード(戻る先が「会議の準備」)も、同じように出す。
+
     「今日の案」は期限のあるカードだけを拾い、日時で持つ会議のカードを拾わないため。資料の行のファイル名に、
     その回の日付が入っているかも見る(入っていなければ、その回の資料はまだない)。
     開催日は、「日時」の行の日付(YYYY-MM-DD)か、「毎週」と曜日(「火曜・金曜」のように並んでいれば、どれも)から出す。
     日付を過ぎた会議のカード(消し忘れ・直し忘れ)も出す。
     """
+    back = common.back_map(text)
     rows, sec, cur = [], "", None
     for line in text.splitlines():
         if line.startswith("## "):
@@ -417,7 +422,7 @@ def meeting_lines(text, today):
             continue
         m = re.match(r"- #(\d+) (.*)", line)
         if m:
-            cur = {"no": m.group(1), "title": m.group(2), "when": "", "docs": []} if "会議" in sec else None
+            cur = {"no": m.group(1), "title": m.group(2), "when": "", "docs": []} if "会議" in (back.get(m.group(1)) or sec) else None
             if cur:
                 rows.append(cur)
             continue

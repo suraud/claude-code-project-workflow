@@ -12,6 +12,11 @@
         実行し、Backlog と見比べる(出力は全部読む。省くのは --no-check)
   card.py to <番号> <やる|待ち|手が空いたら>
       - カードを、別の列(「自分がやる・決める」「相手の回答待ち」「手が空いたら」)の先頭へ移す。カードの中身は変えない
+      - 「対応中」の節のカード(担当のペインが開いている)は、節を動かさず、「戻る先」の行を書き換える
+
+「対応中」の節: 担当のペインが開いているカードを置く節。pane.py open が移し、close が戻す(このファイルの enter、leave、sync)。
+手では移さない。もとの節の名前は、カードの「戻る先」の行に持つ。戻すときは、戻る先が「やる」か「回答待ち」なら、
+その時点の項目で決める(済んでいない先頭の項目が「待ち:」なら「回答待ち」、そうでなければ「やる」)。ほかは、戻る先の節。
   card.py keys
       - 全部のカードで、項目・次にやること・最後の動きに出てくる課題キーを「課題」の行に足す
 
@@ -139,6 +144,41 @@ def move(no, text, note, board, history, now=None):
 
 
 SECTIONS = {"やる": "やる", "待ち": "回答待ち", "手が空いたら": "手が空いたら"}
+DOING, BACK = common.DOING, common.BACK
+WAIT_ITEM = re.compile(r"\d+\.\s*(\[[^\]]*\]\s*)?待ち")  # 済んでいない先頭の項目が「待ち:」か(hook の、列と項目の点検と同じ見方)
+
+
+def head_of(lines, start):
+    """行 start のカードがある節の、見出しの行の番号。節の外なら None。"""
+    return max((i for i, l in enumerate(lines[:start]) if l.startswith("## ")), default=None)
+
+
+def find_head(lines, word):
+    """見出しに word がある節の、見出しの行の番号。なければ None。"""
+    return next((i for i, l in enumerate(lines) if l.startswith("## ") and word in l), None) if word else None
+
+
+def shift(lines, start, end, word, block=None):
+    """カード(行 start〜end)を、見出しに word がある節の先頭へ移す。block を渡すと、その行に差し替えて移す。"""
+    old = lines[start:end]
+    while old and old[-1] == "":
+        old.pop()
+    del lines[start:start + len(old)]            # 後ろの空行は、節の区切りとして残す
+    if lines[start - 1] == "" and start < len(lines) and lines[start] == "":
+        del lines[start]                          # 空行が 2 つ続いたら、1 つにする
+    head = find_head(lines, word)
+    at = head + 1
+    if at < len(lines) and lines[at] == "":
+        at += 1
+    else:
+        lines.insert(at, "")
+        at += 1
+    block = old if block is None else block
+    lines[at:at] = block
+    after = at + len(block)
+    if after >= len(lines) or lines[after].startswith("## "):
+        lines.insert(after, "")                   # 空だった節に入れたときも、次の節(かファイルの終わり)との間に、空行を残す
+    return head
 
 
 def to(no, where, board):
@@ -147,6 +187,7 @@ def to(no, where, board):
     列を移すために、タスクボードの全体を、その場で書いたスクリプトで読んで書き戻すと、ロックを取らないので、
     2 つのペインが同時に書いたときに片方の書き換えが消える。カードの中身(行)は変えない。
     移す先は、見出しに SECTIONS の語がある節。同じ節にあれば、何もしない。
+    「対応中」の節のカード(担当のペインが開いている)は、節を動かさず、「戻る先」の行を書き換える。
     """
     lines = board.read_text(encoding="utf-8").split("\n")
     start, end = card_span(lines, no)
@@ -154,31 +195,111 @@ def to(no, where, board):
         print("カード %s 番が、タスクボードにない" % no)
         return 1
     word = SECTIONS[where]
-    head = next((i for i, l in enumerate(lines) if l.startswith("## ") and word in l), None)
+    head = find_head(lines, word)
     if head is None:
         print("タスクボードに、「%s」の節がない" % word)
         return 1
-    now_head = max(i for i, l in enumerate(lines[:start]) if l.startswith("## "))
-    if now_head == head:
-        print("カード %s 番は、もう「%s」にある(何もしていない)" % (no, lines[head][3:].strip()))
+    now_head = head_of(lines, start)
+    name = lines[head][3:].strip()
+    if now_head is not None and DOING in lines[now_head]:
+        new = "  - %s: %s" % (BACK, name)
+        idx = next((i for i in range(start + 1, end) if lines[i].startswith("  - %s:" % BACK)), None)
+        if idx is None:
+            lines.insert(start + 1, new)
+        elif lines[idx] == new:
+            print("カード %s 番の戻る先は、もう「%s」(何もしていない)" % (no, name))
+            return 0
+        else:
+            lines[idx] = new
+        board.write_text("\n".join(lines), encoding="utf-8")
+        print("カード %s 番は「%s」の節にある(担当のペインが開いている)。節は動かさず、戻る先を「%s」にした" % (no, DOING, name))
         return 0
-    block = lines[start:end]
-    while block and block[-1] == "":
-        block.pop()
-    del lines[start:start + len(block)]          # 後ろの空行は、節の区切りとして残す
-    if lines[start - 1] == "" and start < len(lines) and lines[start] == "":
-        del lines[start]                          # 空行が 2 つ続いたら、1 つにする
-    head = next(i for i, l in enumerate(lines) if l.startswith("## ") and word in l)
-    at = head + 1
-    if at < len(lines) and lines[at] == "":
-        at += 1
-    else:
-        lines.insert(at, "")
-        at += 1
-    lines[at:at] = block
+    if now_head == head:
+        print("カード %s 番は、もう「%s」にある(何もしていない)" % (no, name))
+        return 0
+    head = shift(lines, start, end, word)
     board.write_text("\n".join(lines), encoding="utf-8")
     print("カード %s 番を、「%s」の先頭へ移した" % (no, lines[head][3:].strip()))
     return 0
+
+
+def doing_cards(lines):
+    """「対応中」の節にあるカードの番号。"""
+    return set(common.back_map("\n".join(lines)))
+
+
+def enter(lines, no):
+    """カードを「対応中」の節の先頭へ移し、もとの節の名前を「戻る先」の行に書く。lines を書き換え、したことの文を返す。
+
+    カードがない、もう「対応中」にある、節の外にあるときは、何もせず None を返す。「対応中」の節がなければ、
+    最初の節の前に作る。
+    """
+    start, end = card_span(lines, no)
+    if start is None:
+        return None
+    now_head = head_of(lines, start)
+    if now_head is None or DOING in lines[now_head]:
+        return None
+    name = lines[now_head][3:].strip()
+    block = lines[start:end]
+    while block and block[-1] == "":
+        block.pop()
+    block = [block[0], "  - %s: %s" % (BACK, name)] + [l for l in block[1:] if not l.startswith("  - %s:" % BACK)]
+    if find_head(lines, DOING) is None:
+        first = next(i for i, l in enumerate(lines) if l.startswith("## "))
+        lines[first:first] = ["## " + DOING, "", ""]
+        start, end = start + 3, end + 3
+    shift(lines, start, end, DOING, block)
+    return "カード %s 番を、「%s」から「%s」へ移した(担当のペインが開いている)" % (no, name, DOING)
+
+
+def leave(lines, no):
+    """「対応中」の節のカードを、戻る先の節の先頭へ戻し、「戻る先」の行を消す。lines を書き換え、したことの文を返す。
+
+    戻る先が「やる」か「回答待ち」なら、いまの項目で決める(済んでいない先頭の項目が「待ち:」なら「回答待ち」、
+    そうでなければ「やる」。済んでいない項目がなければ、戻る先のまま)。ほかは、戻る先の節。
+    戻る先の節が見つからなければ、「やる」の節へ戻す。それもなければ、動かさない。
+    「対応中」にないカードは、何もせず None を返す。
+    """
+    start, end = card_span(lines, no)
+    if start is None:
+        return None
+    now_head = head_of(lines, start)
+    if now_head is None or DOING not in lines[now_head]:
+        return None
+    block = lines[start:end]
+    while block and block[-1] == "":
+        block.pop()
+    name = next((l.split(":", 1)[1].strip() for l in block[1:] if l.startswith("  - %s:" % BACK)), "")
+    word = name
+    if "やる" in name or "回答待ち" in name or not name:
+        first = next((m.group(1) for m in (re.match(r"\s+- \[ \] (.*)", l) for l in block) if m), None)
+        word = ("回答待ち" if WAIT_ITEM.match(first) else "やる") if first is not None else ("回答待ち" if "回答待ち" in name else "やる")
+    if find_head(lines, word) is None or DOING in lines[find_head(lines, word)]:
+        word = "やる"
+    head = find_head(lines, word)
+    if head is None or DOING in lines[head]:
+        return "カード %s 番を、「%s」から戻せなかった(戻る先「%s」の節も、「やる」の節もない)" % (no, DOING, name)
+    block = [l for i, l in enumerate(block) if i == 0 or not l.startswith("  - %s:" % BACK)]
+    head = shift(lines, start, end, word, block)
+    return "カード %s 番を、「%s」から「%s」へ戻した(担当のペインが閉じた)" % (no, DOING, lines[head][3:].strip())
+
+
+def sync(board, open_nos):
+    """担当のペインが開いているカードを「対応中」の節に、開いていないカードを戻る先の節に、合わせる。したことの文の一覧を返す。
+
+    何度実行しても、同じ結果になる。合っていれば、ファイルを書かない。ロックは、呼ぶ側が取る。
+    pane.py の open と close、メインの発言のたびの hook(利用者が tmux でペインを直接閉じた分を戻す)が呼ぶ。
+    """
+    lines = board.read_text(encoding="utf-8").split("\n")
+    doing = doing_cards(lines)
+    num = lambda x: int(x) if x.isdigit() else 0
+    out = [enter(lines, no) for no in sorted(set(open_nos) - doing, key=num)]
+    out += [leave(lines, no) for no in sorted(doing - set(open_nos), key=num)]
+    out = [x for x in out if x]
+    if out:
+        board.write_text("\n".join(lines), encoding="utf-8")
+    return out
 
 
 def keys(board):

@@ -30,15 +30,19 @@ RELOAD_SECONDS = 60  # 開いたままのボードが自分で読み直す間隔
 
 # 正本の節。見出しにこの語が含まれていれば、その節として扱う
 SECTIONS = [
+    ("doing", "対応中"),
     ("wait", "回答待ち"),
     ("do", "やる"),
     ("ask", "質問"),
     ("later", "手が空いたら"),
     ("meet", "会議"),
 ]
-# ボードの区画。最初の「いま対応する」は上の段に置き、期限が今日までのカードが、節に関係なく集まる。
+# ボードの区画。最初の「対応中」は、正本の「対応中」の節のカード(00-pane が、担当のペインを開いているあいだ置く)。
+# カードがあるときだけ出す。期限が今日までのカードも、ここに出す。
+# 次の「いま対応する」には、期限が今日までのカードが、節に関係なく集まる。
 # 「会議の準備」は、その下の段に置き、カードがあるときだけ出す。残りは、下の段に列として並べる
 COLUMNS = [
+    ("doing", "対応中", "ペインを開いて進めているもの"),
     ("now", "いま対応する", "期限が今日まで、または過ぎたもの"),
     ("meet", "会議の準備", "会議ごとの最新の資料。日時の近い順"),
     ("do", "自分の番", "自分がやる・決める"),
@@ -47,9 +51,11 @@ COLUMNS = [
     ("later", "手が空いたら", "急がないもの"),
 ]
 ORIGIN_LABEL = {"wait": "相手の番 → 催促する", "do": "自分の番", "ask": "質問に答える", "later": "手が空いたら"}
+# 「対応中」のカードに出す、もとの節(「戻る先」の行)の印
+BACK_LABEL = {"wait": "相手の番", "do": "自分の番", "ask": "質問に答える", "later": "手が空いたら", "meet": "会議"}
 SECTION_NAMES = {"wait": "相手の回答待ち", "do": "自分がやる・決める", "ask": "Claude からの質問", "later": "手が空いたら",
                  "meet": "会議の準備"}
-FIELD_ORDER = ["相手", "課題", "課題の期限日", "場所", "期限", "最後の動き", "次にやること", "メモ", "日時", "資料", "常設"]
+FIELD_ORDER = ["戻る先", "相手", "課題", "課題の期限日", "場所", "期限", "最後の動き", "次にやること", "メモ", "日時", "資料", "常設"]
 # 1〜2 文で書く行。これより長いと、書き換えたときに hook が知らせる(字数は目安)
 SHORT_FIELDS = ("次にやること", "最後の動き", "メモ")
 LONG_CHARS = 120
@@ -166,6 +172,12 @@ def parse(path):
                 card["notes"].append(body)
     for c in cards:
         c["issue_base"] = issue_base
+        # 「対応中」の節のカードは、もとの節(「戻る先」の行)のカードとして扱い、対応中の印を持たせる。
+        # 期限、会議の日時、並び順は、もとの節の決まりのまま。「戻る先」が読めなければ、「やる」とみなす
+        c["doing"] = c["column"] == "doing"
+        if c["doing"]:
+            back = c["fields"].get("戻る先") or ""
+            c["column"] = next((key for key, word in SECTIONS if key != "doing" and word in back), "do")
     return cards
 
 
@@ -345,6 +357,8 @@ def is_now(card, today):
 
 
 def board_column(card, today):
+    if card.get("doing"):
+        return "doing"
     return "now" if is_now(card, today) else card["column"]
 
 
@@ -493,15 +507,18 @@ def card_no(card):
     return '<span class="no">%d 番</span>' % card["no"] if card["no"] is not None else ""
 
 
-def render_row(card, today):
-    """左の一覧の 1 行。件名、期限、残りの項目の数、次にやること。押すと、右に詳細が出る。"""
+def render_row(card, today, mirror=False):
+    """左の一覧の 1 行。件名、期限、残りの項目の数、次にやること。押すと、右に詳細が出る。
+
+    mirror は、「対応中」の会議のカードを、「会議の準備」の一覧にも出すときの 2 つ目の行(件数と矢印キーでは数えない)。
+    """
     f = card["fields"]
     lines = []
     if card["column"] == "meet":
         lines.append(meeting_label(card, today))
     else:
         meta = []
-        if is_now(card, today):
+        if is_now(card, today) and not card.get("doing"):  # 「対応中」のカードは、もとの節の印を、件名の上に出す
             meta.append('<span class="origin">%s</span>' % esc(ORIGIN_LABEL[card["column"]]))
         meta.append(due_label(card, today))
         progress = progress_label(card)
@@ -520,9 +537,12 @@ def render_row(card, today):
     if keys:
         lines.append('<span class="rkeys">%s</span>' % " ".join(issue_chip(card, k) for k in keys))
     tag = '<span class="tag">常設</span>' if card["column"] == "meet" and is_regular(card) else ""
-    return ('<div class="row%s" role="button" tabindex="0" data-key="%s" data-project="%s">'
+    if card.get("doing"):
+        tag += '<span class="tag">%s</span>' % ("対応中" if mirror else esc(BACK_LABEL[card["column"]]))
+    return ('<div class="row%s" role="button" tabindex="0" data-key="%s" data-project="%s"%s>'
             '<span class="rhead"><span class="proj">%s</span>%s%s</span><b>%s</b>%s</div>') % (
                 " is-late" if is_late(card, today) else "", esc(card_key(card)), esc(card["project"]),
+                ' data-mirror="1"' if mirror else "",
                 esc(card["project"]), card_no(card), tag, esc(card["title"]),
                 "".join('<span class="rline">%s</span>' % l for l in lines))
 
@@ -538,7 +558,9 @@ def render_pane(card, today):
     f = card["fields"]
     meet = card["column"] == "meet"
     meta = [meeting_label(card, today) if meet else due_label(card, today)]
-    if not meet:
+    if card.get("doing"):
+        meta.append(esc("対応中(戻る先: %s)" % SECTION_NAMES[card["column"]]))
+    elif not meet:
         meta.append(esc(ORIGIN_LABEL[card["column"]] if is_now(card, today) else SECTION_NAMES[card["column"]]))
     progress = progress_label(card)
     if progress:
@@ -578,8 +600,8 @@ def sort_key(card):
 
 
 CSS = """
-:root{--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--sub:#57606a;--line:#d0d7de;--sel:#ddf4ff;--now:#c0392b;--wait:#b8641a;--do:#0969da;--ask:#8250df;--later:#57606a;--meet:#1a7f37;--late:#c0392b;--latebg:#fdecea}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--sub:#9da7b3;--line:#30363d;--sel:#10294a;--now:#e0675a;--wait:#e09a4f;--do:#4493f8;--ask:#a371f7;--later:#9da7b3;--meet:#3fb950;--late:#e0675a;--latebg:#3a1d1a}}
+:root{--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--sub:#57606a;--line:#d0d7de;--sel:#ddf4ff;--doing:#bf3989;--now:#c0392b;--wait:#b8641a;--do:#0969da;--ask:#8250df;--later:#57606a;--meet:#1a7f37;--late:#c0392b;--latebg:#fdecea}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--sub:#9da7b3;--line:#30363d;--sel:#10294a;--doing:#e275ad;--now:#e0675a;--wait:#e09a4f;--do:#4493f8;--ask:#a371f7;--later:#9da7b3;--meet:#3fb950;--late:#e0675a;--latebg:#3a1d1a}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;font-size:14px;line-height:1.6}
 main{max-width:1440px;margin:0 auto;padding:16px 16px 48px}
@@ -698,7 +720,7 @@ JS = """
   function show(key){
     document.querySelectorAll('.pane.on').forEach(function(p){p.classList.remove('on');store.appendChild(p)});
     var row=rowOf(key),p=panes[key];
-    rows.forEach(function(r){r.classList.toggle('on',r===row)});
+    rows.forEach(function(r){r.classList.toggle('on',!!row&&r.dataset.key===key)});
     sel=row&&p?key:'';
     if(hint)hint.style.display=sel?'none':'';
     if(!sel)return;
@@ -715,7 +737,7 @@ JS = """
     var total=0;
     rows.forEach(function(r){
       var p=r.dataset.project;
-      if(!gone[p])total++;
+      if(!gone[p]&&!r.dataset.mirror)total++;
       r.style.display=(name?p===name:!gone[p])?'':'none';
     });
     var np=document.getElementById('n-projects'),nc=document.getElementById('n-cards');
@@ -747,7 +769,7 @@ JS = """
   document.addEventListener('keydown',function(e){
     if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;
     if(e.metaKey||e.ctrlKey||e.altKey)return;
-    var v=rows.filter(visible),i=v.indexOf(rowOf(sel));
+    var v=rows.filter(function(r){return visible(r)&&!r.dataset.mirror}),i=v.indexOf(rowOf(sel));
     var next=v[i+(e.key==='ArrowDown'?1:-1)];
     if(!next)return;
     e.preventDefault();
@@ -826,11 +848,13 @@ def render(projects, now):
         parts.append('<p class="empty">タスクボード.md のあるプロジェクトが、まだありません。</p>')
     groups = []
     for key, title, desc in COLUMNS:
-        col = sorted((c for c in cards if board_column(c, today) == key), key=sort_key)
+        # 「対応中」の会議のカードは、「会議の準備」の一覧にも残す(会議の一覧から、今日の会議が抜けないように)
+        mirror = lambda c: key == "meet" and c.get("doing") and c["column"] == "meet"
+        col = sorted((c for c in cards if board_column(c, today) == key or mirror(c)), key=sort_key)
         if not col:
             continue
         groups.append('<section class="group" style="--c:var(--%s)"><h2 title="%s">%s <span>%d 件</span></h2>%s</section>' % (
-            key, esc(desc), title, len(col), "".join(render_row(c, today) for c in col)))
+            key, esc(desc), title, len(col), "".join(render_row(c, today, mirror(c)) for c in col)))
     parts.append('<div class="app"><div class="list">%s</div>'
                  '<div class="detail" id="detail"><p class="empty" id="hint">カードが、まだありません。</p></div></div>' % "".join(groups))
     parts.append('<div id="panes">%s</div>' % "".join(render_pane(c, today) for c in cards))
@@ -911,6 +935,12 @@ def hook_edit():
                      ensure_ascii=False))
 
 
+def section_label(card):
+    """セッションの最初の一覧に出す、節の名前。「対応中」のカードは、戻る先の節も出す。"""
+    name = SECTION_NAMES[card["column"]]
+    return "対応中。戻る先: %s" % name if card.get("doing") else name
+
+
 def hook_start():
     data = read_hook_input()
     projects = build()
@@ -932,7 +962,7 @@ def hook_start():
                 elif c.get("when") is not None and c["when"] < today:
                     info.append("日時を過ぎている。会議が終わっていれば消す")
                 info.append("資料 " + ("、".join(c["docs"]) or "なし"))
-                lines.append("- %s [%s] %s(%s)" % (no, SECTION_NAMES["meet"], c["title"], "、".join(info)))
+                lines.append("- %s [%s] %s(%s)" % (no, section_label(c), c["title"], "、".join(info)))
                 continue
             if c["due"] is None:
                 due = "期限なし"
@@ -944,7 +974,7 @@ def hook_start():
                 due += "、" + progress_label(c)
             if issue_keys(c):
                 due += "、課題 " + "、".join(issue_keys(c))
-            lines.append("- %s [%s] %s(%s)" % (no, SECTION_NAMES[c["column"]], c["title"], due))
+            lines.append("- %s [%s] %s(%s)" % (no, section_label(c), c["title"], due))
         msg = ("このプロジェクトのタスクボード(%s)のカードです。利用者が動く・待つことの一覧で、"
                "書き換えの決まりは ~/.claude/skills/00-board/format.md にあります。"
                "作業の中で、返事が来た・片づいた・増えた、に気づいたら書き換えてください。\n%s") % (

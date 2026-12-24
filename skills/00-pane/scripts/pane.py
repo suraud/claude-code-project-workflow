@@ -10,6 +10,8 @@
       - 最初の指示(読むファイル、やること、止まる所、触らないもの)は、このスクリプトが決まった形で渡す。
         やることの最初は、導入(何の件か)。利用者は、その件を初めて見ることがあるため
       - 同じカードのペインがもう開いていたら、開かない
+      - 開いたら、カードを、タスクボードの「対応中」の節へ移す(もとの節の名前は、カードの「戻る先」の行に書く)。
+        閉じたら、戻す。利用者が tmux でペインを直接閉じたときは、メインの次の発言のときに、hook が戻す
       - 場所は、30-tmux の skill があれば、その決まりの順(右、右の下、左の下、…、7 つ目から新しいタブ)。
         なければ、右に開く
       - ペインの題名(枠の上に出る)は「カード63【区分】件名」の形にする。claude を `-n 名前` で起動して付ける
@@ -55,6 +57,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import card  # noqa: E402
 
 ROOT, BOARD, STATE_DIR = common.ROOT, common.BOARD, common.STATE_DIR
 OPEN = Path.home() / ".claude/skills/30-tmux/scripts/tmux-open.sh"
@@ -195,6 +198,19 @@ def split(name, run, place):
     return pane, {"--below": "下", "--window": "新しいタブ"}.get(place, "右"), ""
 
 
+def doing(no, on):
+    """カードを、タスクボードの「対応中」の節へ移す(on)。もとの節へ戻す(on でない)。card.py と同じロックの中で書く。"""
+    try:
+        with card.locked():
+            lines = BOARD.read_text(encoding="utf-8").split("\n")
+            said = (card.enter if on else card.leave)(lines, no)
+            if said:
+                BOARD.write_text("\n".join(lines), encoding="utf-8")
+                print(said)
+    except Exception as e:
+        print("カード %s 番を、「%s」の節%sなかった: %s: %s" % (no, common.DOING, "へ移せ" if on else "から戻せ", type(e).__name__, e))
+
+
 def open_pane(no, note, place, command=None, model=None, effort=None):
     if not os.environ.get("TMUX"):
         print("tmux の外では開けない")
@@ -223,6 +239,7 @@ def open_pane(no, note, place, command=None, model=None, effort=None):
     how = "" if command else "。モデル: %s、effort: %s" % (model or "指定なし", effort or "指定なし")
     print("カード %s 番のペインを開いた: %s(場所: %s)。題名: %s%s" % (no, pane, where, name, how))
     print("閉じるとき: %s/pane.py close %s" % (common.CMD, no))
+    doing(no, True)
     if not command:  # 開いたセッションを、メインにする(hook が、メインに「いま進めているカード」を持たせない)
         subprocess.run([sys.executable, str(common.SCRIPTS / "pane_hook.py"), "main", "on"])
     return 0
@@ -409,6 +426,8 @@ def close_pane(no, force=False):
         rc, _ = tmux("kill-pane", "-t", pane)
         ok = ok and rc == 0
         print("カード %s 番のペイン(%s)を%s" % (no, pane, "閉じた" if rc == 0 else "閉じられなかった"))
+    if ok:
+        doing(no, False)
     if ok:  # 控えは、閉じたら消す(次に同じカードを開いたペインは、最初から控える)
         try:
             (LOGS / ("%s.jsonl" % no)).unlink()

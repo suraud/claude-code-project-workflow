@@ -25,7 +25,8 @@
   1. この回に道具を使って作業したのに、最後の返事に「次の候補」も、質問・お願いもない
      (サブエージェントの報告や裏の作業の知らせで始まった回の、400 字より短い返事は見ない)
   2. カードの列と、済んでいない先頭の項目が食い違っている。「自分がやる・決める」の列なのに先頭が「待ち:」、
-     「相手の回答待ち」の列なのに先頭が「待ち:」でない
+     「相手の回答待ち」の列なのに先頭が「待ち:」でない。「対応中」の節のカード(担当のペインが開いている)は、見ない
+     (ペインを閉じて戻すときに、スクリプトが項目で節を決めるため)
   3. カードの「最後の動き」が、「課題の期限日」を確かめた時刻より新しい(投稿のあとに board-check.py を実行させる)。
      「最後の動き」の時刻が、いまより先
   4. カードの直し漏れ。項目・次にやること・最後の動きに出てくる課題キーが「課題」の行にない。
@@ -43,6 +44,9 @@
   9. タスクボード、経緯、CLAUDE.md、TODO.md、docs/00_前提/ の md を、Write で全体ごと書き直すのを止める。
      Write は覚えている中身で全体を書き戻すので、別のセッションが書いた分を消すため。Edit は止めない
   10. 担当のペインが、HTML を report-tab.py open で直接開こうとしたら、pane.py show に回す(カードの番号を入れるため)
+  11. メインの発言のたびに、タスクボードの「対応中」の節を、開いているペインに合わせる(見張らずに、スクリプトが書き換える)。
+     ペインを開く・閉じるときは pane.py が移す・戻すので、ここで拾うのは、利用者が tmux でペインを直接閉じた分。
+     tmux の一覧を読めなかったときと、ほかのセッションがタスクボードを書いている最中は、何もしない
 
 ■ プロジェクトだけの点検
   プロジェクトの scripts/pane_local.py(設定の local で替えられる)に、次の名前の関数を置くと、この hook が呼ぶ。
@@ -374,6 +378,27 @@ def open_pane_cards():
     試しのときは、環境変数 HOOK_GATE_PANES(「59,63」の形。空でもよい)で替える。
     """
     return common.open_cards()
+
+
+def sync_doing():
+    """タスクボードの「対応中」の節を、開いているペインに合わせる(メインの発言のたび)。したことの文の一覧。
+
+    ペインを開く・閉じるときは pane.py が移す・戻す。ここで拾うのは、利用者が tmux でペインを直接閉じた分と、
+    この仕組みを入れる前から開いていたペインの分。tmux の一覧を読めなかったとき、ほかのセッションが
+    タスクボードを書いている最中のときは、何もしない(次の発言のときに合わせる)。
+    """
+    import fcntl
+    nos = common.open_cards_sure()
+    if nos is None or not Path(BOARD).exists():
+        return []
+    import card
+    card.LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(card.LOCK, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return []
+        return card.sync(Path(BOARD), nos)
 
 
 def board_findings(session=None):
@@ -951,6 +976,15 @@ def prompt(data):
                + _extra("pane_note") + "\n" + focus_note(pc))
     elif is_main(sid):
         try:
+            moved = sync_doing()
+        except Exception as e:
+            moved = []
+            common.ERRORS.append(("「対応中」の節を合わせられなかった", "%s: %s" % (type(e).__name__, e)))
+        if moved:
+            log("UserPromptSubmit", "doing", " / ".join(moved), sid)
+            pre += ("【00-pane: タスクボードの「対応中」の節を、開いているペインに合わせた】スクリプトが書き換えた(手で戻さない)。\n- "
+                    + "\n- ".join(moved) + "\n")
+        try:
             unread = pane_unread()
         except Exception:
             unread = {}
@@ -964,6 +998,7 @@ def prompt(data):
                f"開くペインの案は、`{CMD}/board-check.py` の出力の終わりの「今日の案」(期限が明日までのカード)から、上から順に出す。"
                "同じ出力の「今日・明日の会議」に出た会議は、次の候補に必ず入れる(その回の資料がなければ、その会議のカードのペインを開くかを聞く)。"
                "ペインが開いているカードは、メインは直さない(動きは利用者に伝える。直すのは、そのペイン)。"
+               "ペインが開いているカードは、タスクボードの「対応中」の節にある(移す・戻すのは、スクリプト。手で移さない)。"
                f"ペインを開く前に、どのカードを開くかを利用者に確かめる。ペインの状況を聞かれたら `{CMD}/pane.py review`"
                "(やり取りの読んでいない分、hook が渡した点、カードの最後の動き、いまの画面が出る)。" + _extra("main_note"))
     elif not no:

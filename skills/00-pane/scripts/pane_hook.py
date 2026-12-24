@@ -516,7 +516,8 @@ def pretool(data):
     for gate in (local_gate, board_write_gate, last_move_gate, show_gate):
         try:
             why = gate(data)
-        except Exception:
+        except Exception as e:  # 点検の失敗では止めない(止めると、どの道具も使えなくなる)。失敗は、記録に残す
+            log("PreToolUse", gate.__name__ + ":error", "%s: %s" % (type(e).__name__, e), data.get("session_id"))
             why = None
         if why:
             log("PreToolUse", gate.__name__, why[:200], data.get("session_id"))
@@ -1136,6 +1137,14 @@ def main():
         return 0
     if not BOARD.exists():  # タスクボードのないプロジェクトでは、何もしない
         return 0
+    try:
+        return dispatch(mode, data)
+    finally:  # プロジェクトだけの点検の失敗(読み込み、実行)は、黙って通さず、記録に残す
+        for what, why in common.ERRORS:
+            log(mode, "local:error", "%s: %s" % (what, why), data.get("session_id") if isinstance(data, dict) else None)
+
+
+def dispatch(mode, data):
     if mode == "pretool":
         return pretool(data)
     if mode == "posttool":

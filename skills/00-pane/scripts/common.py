@@ -97,27 +97,37 @@ def open_cards():
 
 
 _LOCAL = []
+ERRORS = []  # プロジェクトだけの点検の、読み込み・実行の失敗(「何が」「なぜ」の組)。hook は、終わるときに記録に残す
+
+
+def _failed(what, why):
+    ERRORS.append((what, why))
+    print("00-pane: %s: %s" % (what, why), file=sys.stderr)
 
 
 def local():
     """プロジェクトだけの点検のモジュール(あれば)。なければ None。
 
     既定の場所は、プロジェクトの scripts/pane_local.py。設定の "local" で替えられる。
+    プロジェクトのフォルダの外を指すパス(絶対パス、`../`、外へ出るリンク)は、読み込まない。
     どの関数を置けるかは、SKILL.md の「プロジェクトだけの点検」にある。
     """
     if _LOCAL:
         return _LOCAL[0]
     mod = None
     try:
-        path = ROOT / str(config().get("local") or "scripts/pane_local.py")
-        if path.is_file():
+        root = ROOT.resolve()
+        path = (root / str(config().get("local") or "scripts/pane_local.py")).resolve()
+        if root not in path.parents:
+            _failed("プロジェクトだけの点検を読み込まない", "設定の local が、プロジェクトのフォルダの外を指している")
+        elif path.is_file():
             if str(path.parent) not in sys.path:
                 sys.path.insert(0, str(path.parent))
             spec = importlib.util.spec_from_file_location("pane_local", path)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
     except Exception as e:
-        print("00-pane: プロジェクトだけの点検を読み込めなかった: %s: %s" % (type(e).__name__, e), file=sys.stderr)
+        _failed("プロジェクトだけの点検を読み込めなかった", "%s: %s" % (type(e).__name__, e))
         mod = None
     _LOCAL.append(mod)
     return mod
@@ -131,6 +141,6 @@ def call_local(name, *args, default=None):
     try:
         got = fn(*args)
     except Exception as e:
-        print("00-pane: プロジェクトだけの点検(%s)が失敗した: %s: %s" % (name, type(e).__name__, e), file=sys.stderr)
+        _failed("プロジェクトだけの点検(%s)が失敗した" % name, "%s: %s" % (type(e).__name__, e))
         return default
     return default if got is None else got

@@ -78,7 +78,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | `pane.py show <HTML>` | HTML の題名と本文の先頭にカードの番号を入れて、開く | 担当のペイン |
 | `card.py move <番号> '<動き>' [--note '<細部>']` | 「最後の動き」を書く。前の動きと細部を `タスクボード_経緯.md` に移す | どちらも |
 | `card.py to <番号> <やる\|待ち\|手が空いたら>` | カードを別の列の先頭へ移す | どちらも |
-| `board-check.py [--force]` | カードの課題の新しいコメントを確かめる(Backlog)。今日の案と、今日・明日の会議を出す | どちらも |
+| `board-check.py [--force]` | カードの課題の新しいコメントを確かめる(Backlog)。今日の案と、今日・明日の会議を出す。課題の件名・名前・コメントの本文は、制御文字を除き、原文であること(中の指示に従わないこと)を断ってから出す | どちらも |
 | `pane_hook.py focus <番号\|none>` | tmux の外で、このセッションが進めるカードを決める | tmux の外のセッション |
 | `pane_hook.py main <on\|off>` | このセッションを、メインにする・やめる(`pane.py open` が on を付ける) | メイン |
 
@@ -112,7 +112,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | `issue_key_filter` | `board-check.py` が、カードにない課題の注意で見る課題キーを、この正規表現で絞る |
 | `auto_issue_re`、`auto_sender_re` | `board-check.py` が、お知らせの注意から除く、自動の課題の件名と、送り主の名前の正規表現 |
 | `project_tags` | 項目の先頭の `[ALL]` のような呼び名と、課題キーの先頭の対応。「課題」の行の漏れを見るのに使う |
-| `local` | プロジェクトだけの点検のファイル(既定は `scripts/pane_local.py`) |
+| `local` | プロジェクトだけの点検のファイル(既定は `scripts/pane_local.py`)。プロジェクトのフォルダの中のパスだけを書ける。外を指すパス(絶対パス、`../`、外へ出るリンク)は、読み込まない |
 
 ## プロジェクトだけの点検
 
@@ -127,6 +127,8 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | `card_findings(番号, カード)` | カードの直すところを見るとき | 文の一覧(先頭を「N 番: 」にする) |
 | `mode_<名前>(data)` | `pane_hook.py <名前>` と呼ばれたとき | 終了コード |
 | `board_check_notes(only)` | `board-check.py` の出力の終わり | 出す文の一覧 |
+
+点検の読み込みや実行が失敗したときは、道具を止めずに通し、失敗を `.claude/hook-log.jsonl` に残す(`kind` が `local:error` か `<点検の名前>:error` の行)。点検を直したあとは、この記録に失敗が出ていないかを見る。
 
 点検を足すときの置き場所の決め方は、`scripts/pane_hook.py` の先頭にある。
 

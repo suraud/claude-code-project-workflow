@@ -266,7 +266,7 @@ def poke(pane, check_focus=True, wait=0.5):
         r = (out.split("\t") + [""] * 5)[:5] if rc == 0 else None
         if r is None:
             return False, "ペインの状態を読めなかった"
-        turn = r[0] or ("done" if r[1] == "done" else "")
+        turn = r[0] or ("done" if r[1] in ("done", "idle") else "")  # idle(待機中)も、止まっている
         if turn != "done":
             return False, "作業中か、止まっているかが分からない"
         if check_focus and r[2] == "1" and r[3] == "1" and r[4] not in ("", "0"):

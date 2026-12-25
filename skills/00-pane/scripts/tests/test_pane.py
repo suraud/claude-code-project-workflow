@@ -1127,6 +1127,8 @@ def poke_with(fake, **kw):
 f = FakeTmux()
 check("poke: 止まっていて、入力欄が空のペインには、決まった 1 行だけを入れて Enter を送る(本文は送らない)",
       poke_with(f) == (True, "") and f.sent == box.WAKE and box.WAKE.startswith(hg.NOTE_HEAD))
+f = FakeTmux(info="\tidle\t0\t0\t1")
+check("poke: 00-pane の印がなく、30-tmux の印が待機中(idle)のペインも、止まっていると読んで起こす", poke_with(f) == (True, "") and f.sent == box.WAKE)
 f = FakeTmux(typed="書きかけの文")
 ok, why = poke_with(f)
 check("poke: 入力欄に書きかけがあれば、打った分だけを消して、Enter を送らない(書きかけは残る)",
@@ -1218,6 +1220,23 @@ rc, out = run("prompt", {"session_id": "BX-PANE", "prompt": "こんにちは"}, 
 check("hook: 渡した知らせは、次の発言では渡さない。利用者の発言は、控える", "連絡が届いた" not in out and said_n() == n1 + 1)
 tell(tellenv, "36", "--fyi", "道具のあとに届く知らせ")
 rc, out = run("posttool", {"session_id": "BX-PANE", "tool_name": "Bash", "tool_input": {"command": "ls"}}, env=penv)
+_idle = Path(tempfile.mkdtemp(prefix="idle-")) / "tmux-idle.sh"
+_idle.write_text("#!/bin/sh\n", encoding="utf-8")
+_bg = {"session_id": "BX-IDLE", "tool_name": "Bash", "tool_input": {"command": "sleep 60", "run_in_background": True}}
+_ienv = dict(penv, HOOK_GATE_IDLE=str(_idle))
+_rc, _o = run("posttool", _bg, env=_ienv)
+check("posttool: 担当のペインがコマンドを裏に回したら、「待機中」の印の決まりを渡す(呼ぶとき・呼ばないとき・止まるたび)",
+      all(x in _o for x in ("【00-pane: コマンドを裏に回した】", "tmux-idle.sh", "待機中", "質問や了承の依頼で止まるとき", "--cancel", "止まるたびに実行する")))
+_rc, _o = run("posttool", dict(_bg, tool_input={"command": "sleep 60"}), env=_ienv)
+check("posttool: 裏に回していないコマンドでは、渡さない", "コマンドを裏に回した" not in _o)
+_rc, _o = run("posttool", dict(_bg, tool_name="Edit", tool_input={"file_path": "/tmp/x.txt", "run_in_background": True}), env=_ienv)
+check("posttool: Bash でない道具では、渡さない", "コマンドを裏に回した" not in _o)
+_rc, _o = run("posttool", _bg, env=dict(penv, HOOK_GATE_IDLE=str(_idle.parent / "ない.sh")))
+check("posttool: 印を付けるスクリプト(30-tmux の skill)がない環境では、渡さない", "コマンドを裏に回した" not in _o)
+_rc, _o = run("posttool", _bg, env={k: v for k, v in _ienv.items() if k != "BOARD_CARD"})
+check("posttool: メイン(担当のペインでないセッション)には、渡さない", "コマンドを裏に回した" not in _o)
+_rc, _o = run("posttool", _bg, env=dict({k: v for k, v in _ienv.items() if k != "BOARD_CARD"}, BOARD_ROLE="liaison"))
+check("posttool: 連絡係には、渡さない", "コマンドを裏に回した" not in _o)
 check("hook: 担当のペインが作業中なら、道具のあとに渡す", "道具のあとに届く知らせ" in out and '"PostToolUse"' in out and box.peek("36") == [])
 rc, out = run("posttool", {"session_id": "BX-OTHER", "tool_name": "Bash", "tool_input": {"command": "ls"}}, env=tellenv)
 check("hook: 担当のペインでないセッションの道具のあとには、渡さない(メインの分は、発言のときに渡す)", "連絡" not in out and len(box.peek("main")) == 2)
@@ -1594,6 +1613,14 @@ else:
               rc == 0 and row[0]["id"] == ids[1] and row[0]["card"] == "1" and row[0]["dummy"] == "" and exact(main) and "左から 1 番目" in out)
         check("open: 開いたカードは、「対応中」の節へ移る",
               "## 対応中" in Path(env["BOARD_ROOT"], "docs/00_前提/タスクボード.md").read_text(encoding="utf-8"))
+        _rc, _before = pane_py(env, "list")
+        tm("set-option", "-p", "-t", row[0]["id"], "@claude_state", "idle")
+        _rc, _l = pane_py(env, "list")
+        _rc, _r = pane_py(env, "review", "--all")
+        check("list・review: ペインの印が待機中(idle)のとき、「待機中(…利用者の番ではない)」と出す(印がなければ、出さない)",
+              "待機中" not in _before and "カード 1 番" in _l and "待機中(裏の作業の終わりを待っている。利用者の番ではない)" in _l
+              and "待機中(裏の作業の終わりを待っている。利用者の番ではない)" in _r)
+        tm("set-option", "-p", "-u", "-t", row[0]["id"], "@claude_state")
         pane_py(env, "open", "2", "--command", "sleep", "900")
         pane_py(env, "open", "3", "--command", "sleep", "900")
         li, row, _rest, _sz, _z = shape(main)

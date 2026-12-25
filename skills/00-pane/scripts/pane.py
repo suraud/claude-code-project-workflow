@@ -501,8 +501,10 @@ def show_list(screen):
     for no, pane, cmd, dead in rows:
         _, out = tmux("capture-pane", "-p", "-J", "-t", pane, "-S", "-200")
         pct = ctx_pct(out)
-        print("カード %s 番: %s %s%s%s | %s" % (no, pane, cmd, "(終わっている)" if dead else "",
-                                           "" if pct is None else " | ctx %d%%" % pct, (card_title(no) or "(カードがない)")[:60]))
+        _, state = tmux("display-message", "-p", "-t", pane, "#{@claude_state}")
+        print("カード %s 番: %s %s%s%s%s | %s" % (no, pane, cmd, "(終わっている)" if dead else "",
+                                             " | " + STATES["idle"] if state.strip() == "idle" else "",
+                                             "" if pct is None else " | ctx %d%%" % pct, (card_title(no) or "(カードがない)")[:60]))
         if ctx_note(out):
             print("    " + ctx_note(out))
         if screen:
@@ -517,6 +519,7 @@ HOOKLOG = STATE_DIR / "hook-log.jsonl"
 CUT = 2500                             # 1 つの発言・返事を出す長さ(字)。--full で切らない
 # ペインの状態の印(@claude_state)。30-tmux の skill の hook が付ける。なければ「印なし」と出る
 STATES = {"working": "作業中", "done": "応答完了(利用者の返事待ち。裏の作業の結果待ちのこともある)",
+          "idle": "待機中(裏の作業の終わりを待っている。利用者の番ではない)",
           "waiting": "入力待ち(許可や選択を待っている)"}
 POINTS = """■ 見る点(メインの見回り)
   1. 利用者が言い直した・指摘した所(同じことが、ほかのペインでも起きないか)

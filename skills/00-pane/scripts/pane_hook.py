@@ -71,6 +71,10 @@
      「担当のペインでもメインでもない」は渡さない。直すところは、メインの次の発言のときに、メインに渡る
   20. メインの発言のたびに、メインのウィンドウの決まった並び(layout.py)の区画が欠けていたら、ダミーのペインを足す
      (見張らずに、スクリプトが直す)。利用者が tmux で区画を直接閉じた分を拾う。並びがまだないウィンドウには、何もしない
+  21. 担当のペインが、コマンドを裏に回したとき(Bash の run_in_background)、道具のあとに、「待機中」の印の決まりを 1 文で渡す
+     (進め方は pane.md の 3-2)。裏の作業を待って止まっても、ペインの印が「応答完了」のままで、利用者の番に見えるのを防ぐ。
+     印を付けるのは、30-tmux の skill の tmux-idle.sh で、ペインの Claude が自分で実行する(利用者の番かどうかは、hook には
+     分からない)。そのスクリプトがない環境、メイン、連絡係には、渡さない
 
 ■ プロジェクトだけの点検
   プロジェクトの scripts/pane_local.py(設定の local で替えられる)に、次の名前の関数を置くと、この hook が呼ぶ。
@@ -761,10 +765,31 @@ LIAISON_ROLE = (
     "処理が済んだら、短く答えて止まる。")
 
 
+# 「待機中」の目印を付けるスクリプト(30-tmux の skill)。試しのときは、環境変数 HOOK_GATE_IDLE で替える
+IDLE = Path.home() / ".claude/skills/30-tmux/scripts/tmux-idle.sh"
+IDLE_SHOW = "~/.claude/skills/30-tmux/scripts/tmux-idle.sh"
+IDLE_NOTE = ("【00-pane: コマンドを裏に回した】このあと、利用者のやること・答えることが残っておらず、このコマンドの終わりを待って止まるなら、"
+             "返事を終える直前に `%s` を実行する(ペインの印が「待機中」になる。実行しないと「応答完了」と出て、利用者の番に見える)。"
+             "質問や了承の依頼で止まるとき、終わらないコマンド(開発サーバーなど)のときは、実行しない"
+             "(実行したあとで、質問することにしたら、`%s --cancel`)。待ちが続くあいだは、止まるたびに実行する。")
+
+
+def idle_note(data):
+    """担当のペインが、コマンドを裏に回したときに渡す文(見る点 21)。渡さないときは空。"""
+    if not pane_card() or (os.environ.get("BOARD_ROLE") or "").strip():
+        return ""
+    if (data or {}).get("tool_name") != "Bash" or not ((data or {}).get("tool_input") or {}).get("run_in_background"):
+        return ""
+    fake = os.environ.get("HOOK_GATE_IDLE")
+    if not (Path(fake) if fake is not None else IDLE).is_file():
+        return ""
+    return IDLE_NOTE % (IDLE_SHOW, IDLE_SHOW)
+
+
 def posttool(data):
     """PostToolUse(Bash・Edit・Write)。ボードの分と、プロジェクトだけの分を、まとめて 1 回で出す。"""
     notes = []
-    for f in (board_note, local_note, box_note):
+    for f in (board_note, local_note, box_note, idle_note):
         try:
             n = f(data)
         except Exception:

@@ -79,6 +79,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -108,7 +109,8 @@ FIRST = (
     "止まる前に、このペインだけが知っていること(調べた結果、決めた理由、次にやること)を、カードと経緯に書く"
     "(このペインは、いつ閉じられてもよいようにする。止まるときに hook が確かめる)。"
     "進められる項目がなければ、そう報告して止まる(「このペインは閉じてよい」と書く。このペインに戻るように言わない)。"
-    "(4) 触らないもの: ほかのカード(気づいたことは、報告に書かずに、" + common.CMD + "/pane.py tell 連絡係 '<気づいたこと>' で送る。"
+    "(4) 触らないもの: ほかのカード(気づいたことと、利用者がこのペインで言った、ほかのカードに関わる答え・決定・した事は、"
+    "報告に書かずに、" + common.CMD + "/pane.py tell 連絡係 '<カードの番号と中身>' で送る。"
     "連絡係が開いていないと出たら、報告に、「メインへ:」で始まる 1 行で書く)。Chrome は、自分で新しく作ったタブだけを使う。"
 )
 
@@ -574,6 +576,25 @@ def card_lines(no, board=None):
     return out
 
 
+def other_sent_lines(no, rows):
+    """担当のペイン(no)が、ほかのカードの件を連絡係に送っているときに、見回りと閉じる前に出す行。なければ空。
+
+    rows は、そのペインのやり取りの控え。送ったあとに、利用者の発言があれば、続きの答えが、相手のカードに届いていない
+    ことがある(担当のペインは、気づかずに、自分のカードだけを更新することがある)。メインが、食い違いに気づけるように出す。
+    """
+    since = box.iso_epoch(rows[0].get("t", "")) if rows else 0.0
+    out = []
+    for other, sent in box.sent_about(no, since).items():
+        last = max(float(r.get("t", 0) or 0) for r in sent)
+        after = sum(1 for r in rows if r.get("who") == "利用者" and box.iso_epoch(r.get("t", "")) > last)  # pane_hook.py の USER
+        move = next((l for l in card_lines(other) if l.startswith("最後の動き:")), "最後の動き: (書いていない)")
+        out.append("ほかのカードの件: カード %s 番の件を、連絡係に送っている(知らせ %s。最後は %s)。そのあとの利用者の発言 %d 件%s" % (
+            other, "、".join(str(r.get("id")) for r in sent[-5:]), time.strftime("%H:%M", time.localtime(last)), after,
+            "(続きの答え・決定が、%s 番に届いているかを確かめる)" % other if after else ""))
+        out.append("  %s 番の%s" % (other, move if len(move) <= 200 else move[:200] + "…"))
+    return out
+
+
 def review(only=None, all_=False, full=False, screen=10, drop_closed=True):
     """担当のペインのやり取りの、読んでいない分を出す。出した分は、読んだものとして控える。"""
     seen, opened = _seen(), {p[0]: p for p in panes()}
@@ -598,6 +619,8 @@ def review(only=None, all_=False, full=False, screen=10, drop_closed=True):
             no, (card_title(no) or "(カードがない)")[:50], where, len(new), len(rows)))
         for l in card_lines(no):
             print("  " + (l if len(l) <= 260 else l[:260] + "…"))
+        for l in other_sent_lines(no, rows):
+            print("  " + l)
         if new:
             sids, since = {r.get("session") for r in rows if r.get("session")}, new[0].get("t", "")
             items = [(r.get("t", ""), r.get("who", "?"), r.get("text", "")) for r in new]

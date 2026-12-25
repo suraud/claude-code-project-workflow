@@ -146,6 +146,46 @@ def line(r):
     return "[%s %sから] %s" % (time.strftime("%H:%M", time.localtime(r.get("t", 0))), label(str(r.get("from"))), r.get("text", ""))
 
 
+OTHER_NO = re.compile(r"(?:#|(?<![\d.]))(\d{1,4})\s*番(?!目)|#(\d{1,4})\b")   # 知らせの文の、カードの番号(「71 番」「#71」)
+SENT_HOURS = 12   # ペインの始まりが分からないときに、さかのぼって見る長さ(時間)
+
+
+def iso_epoch(iso):
+    """やり取りの控えの時刻("2026-01-02T03:04:05")を、秒にする。読めなければ 0。"""
+    try:
+        return time.mktime(time.strptime(str(iso)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def board_nos(board=None):
+    """タスクボードにあるカードの番号。読めなければ、空。"""
+    try:
+        return set(re.findall(r"^- #(\d+) ", Path(board or common.BOARD).read_text(encoding="utf-8"), re.M))
+    except OSError:
+        return set()
+
+
+def sent_about(card, since=0.0, board=None):
+    """担当のペイン(card)が、連絡係に送った知らせのうち、文に、ほかのカードの番号が出ているもの。
+
+    {ほかのカードの番号: [知らせの行, …]}(番号の順)。since(秒)より前の知らせは、数えない(前に開いていたペインの分を
+    拾わないため。0 のときは、SENT_HOURS 時間前から)。ほかのカードは、タスクボードにある番号だけ(「2 番目」や、
+    項目の番号を、カードと読まないため)。仕組みへの気づきだけを送った知らせは、入らない。
+    """
+    card, known = str(card), board_nos(board)
+    since = since or (time.time() - SENT_HOURS * 3600)
+    out = {}
+    for r in rows(LIAISON):
+        if str(r.get("from")) != card or float(r.get("t", 0) or 0) < since:
+            continue
+        for a, b in OTHER_NO.findall(str(r.get("text", ""))):
+            n = a or b
+            if n != card and n in known and r not in out.setdefault(n, []):
+                out[n].append(r)
+    return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
+
+
 def liaison_stop():
     """連絡係が止まるとき。未読が残っていれば、続けさせる文を返す。なければ、起こした印を消して None。"""
     with locked():

@@ -1375,6 +1375,71 @@ check("担当のペイン: 「待ち:」の項目だけが残るカードでは�
 out = pane_out("36")
 check("担当のペイン: 動ける項目があるカードでは、いままでどおり、済んでいない項目を渡す",
       NONE_LEFT_TEXT not in out and "カード 36 番の済んでいない項目" in out and "項目がない" not in out)
+# 見る点 22: 担当のペインが、ほかのカードの件を連絡係に送っているとき
+SENT = "【00-pane: このペインは、カード 47 番の件を連絡係に送っている(知らせ 901、902)】"
+_bx = ts / "pane-box"
+_bx.mkdir(parents=True, exist_ok=True)
+_now = time.time()
+
+
+def _sent_rows(*rows_):
+    (_bx / "liaison.jsonl").write_text("".join(json.dumps(dict(to="liaison", kind="act", **r), ensure_ascii=False) + "\n" for r in rows_), encoding="utf-8")
+
+
+_sent_rows({"id": 901, "t": _now - 600, "from": "36", "text": "47 番(会議)の件: 計画書が要るかを調べた"},
+           {"id": 902, "t": _now - 300, "from": "36", "text": "カード 47 番: 担当と期限を確かめた。2 番目の案"},
+           {"id": 903, "t": _now - 200, "from": "36", "text": "仕組みへの気づき: hook の文が長い。項目 3 番、36 番の話"},
+           {"id": 904, "t": _now - 100, "from": "48", "text": "#49 の件を調べた"},
+           {"id": 905, "t": _now - 20 * 3600, "from": "50", "text": "47 番の古い件"})
+_pl = ts / "pane-log"
+_pl.mkdir(parents=True, exist_ok=True)
+_iso = lambda sec: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(sec))
+for _n in ("36", "48"):   # ペインを開いたのは、知らせを送る前(控えの最初の行の時刻)
+    (_pl / (_n + ".jsonl")).write_text(json.dumps({"t": _iso(_now - 900), "who": "利用者", "text": "始め"}, ensure_ascii=False) + "\n", encoding="utf-8")
+out = pane_out("36")
+check("担当のペイン: ほかのカードの件を連絡係に送っていれば、発言のたびに、続きの答え・決定・した事を送るよう渡す(知らせの番号つき)",
+      SENT in out and "止まる前に" in out and "pane.py tell 連絡係" in out and "続きの話は、そのカードのペインで" in out and SENT in pane_out("36"))
+check("担当のペイン: 「#49」の形の番号も、ほかのカードと読む", "カード 49 番の件を連絡係に送っている(知らせ 904)" in pane_out("48"))
+check("担当のペイン: 送ったことのないペイン、古い知らせしかないペインには、渡さない",
+      "の件を連絡係に送っている" not in pane_out("47") and "の件を連絡係に送っている" not in pane_out("50"))
+(_pl / "48.jsonl").write_text(json.dumps({"t": _iso(_now - 50), "who": "利用者", "text": "開き直した"}, ensure_ascii=False) + "\n", encoding="utf-8")
+check("担当のペイン: ペインを開く前に送った知らせ(前に開いていたペインの分)では、渡さない", "の件を連絡係に送っている" not in pane_out("48"))
+check("担当のペイン: 毎回渡す文で、連絡係に送るものに、利用者がこのペインで言った、ほかのカードの答え・決定・した事を入れる",
+      "利用者がこのペインで言った、ほかのカードに関わる答え・決定・した事" in out)
+check("担当のペイン: 項目が残っていないときは、「閉じてよい」と報告する前に、送ったかを確かめるよう渡す(項目があるペインには、渡さない)",
+      "「閉じてよい」と報告する前に" in pane_out("48") and "「閉じてよい」と報告する前に" not in out)
+check("メインと連絡係には、渡さない",
+      "の件を連絡係に送っている" not in main_out() and "の件を連絡係に送っている" not in run("prompt", {"session_id": "L22", "prompt": "こんにちは"}, env=dict(tenv, BOARD_ROLE="liaison"))[1])
+_b = hg.box
+_old_dir, _b.DIR = _b.DIR, _bx
+try:
+    got = _b.sent_about("36", 0, tb)
+    check("送った知らせ(関数): ほかのカードの番号が出ている知らせだけを、番号ごとに返す(自分の番号、ボードにない番号、「2 番目」は、数えない)",
+          list(got) == ["47"] and [r["id"] for r in got["47"]] == [901, 902])
+    check("送った知らせ(関数): since より前の知らせは、数えない(前に開いていたペインの分)。0 なら、決まった時間より前を数えない",
+          [r["id"] for r in _b.sent_about("36", _now - 400, tb).get("47", [])] == [902] and _b.sent_about("50", 0, tb) == {}
+          and list(_b.sent_about("50", 1, tb)) == ["47"])
+    _log = [{"t": _iso(_now - 900), "who": "利用者", "text": "始め"}, {"t": _iso(_now - 250), "who": "利用者", "text": "1: itta 2: sita"},
+            {"t": _iso(_now - 240), "who": "ペイン", "text": "確かめます"}, {"t": _iso(_now - 60), "who": "利用者", "text": "反映済み?"}]
+    _old_board, pn.BOARD = pn.BOARD, tb
+    _old_cb, hg.common.BOARD = hg.common.BOARD, tb
+    try:
+        ls = pn.other_sent_lines("36", _log)
+        check("見回りの行(関数): 送った知らせ、最後に送った時刻、そのあとの利用者の発言の数、相手のカードの最後の動きを出す",
+              len(ls) == 2 and "カード 47 番の件を、連絡係に送っている(知らせ 901、902。最後は %s)" % time.strftime("%H:%M", time.localtime(_now - 300)) in ls[0]
+              and "そのあとの利用者の発言 2 件" in ls[0] and "47 番に届いているかを確かめる" in ls[0] and ls[1].strip().startswith("47 番の最後の動き:"))
+        ls = pn.other_sent_lines("36", _log[:1])
+        check("見回りの行(関数): 送ったあとに利用者の発言がなければ、確かめるようには言わない。送っていないペインは、空",
+              "そのあとの利用者の発言 0 件" in ls[0] and "確かめる" not in ls[0] and pn.other_sent_lines("47", _log) == [])
+    finally:
+        pn.BOARD, hg.common.BOARD = _old_board, _old_cb
+finally:
+    _b.DIR = _old_dir
+(_pl / "36.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in _log), encoding="utf-8")
+x = subprocess.run([sys.executable, str(PANE), "review", "36", "--screen", "0"], capture_output=True, text=True, env=dict(tenv, HOOK_GATE_PANES=""))
+check("pane.py review: 担当のペインが、ほかのカードの件を送っていれば、その行を出す(閉じる前の見回りにも、同じ行が出る)",
+      "ほかのカードの件: カード 47 番の件を、連絡係に送っている" in x.stdout and "そのあとの利用者の発言 2 件" in x.stdout and "47 番の最後の動き:" in x.stdout)
+(_bx / "liaison.jsonl").unlink()
 check("次にやることの文(関数): 行がない・文がない・カードがないときは、空",
       hg.next_step("47", tb).startswith("会議メモ") and hg.next_step("48", tb) == "" and hg.next_step("50", tb) == ""
       and hg.next_step("999", tb) == "" and hg.next_only("49", tb) == "" and hg.next_only("47", tb).startswith("会議メモ"))

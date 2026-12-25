@@ -37,8 +37,8 @@ TEXT_MAX = 1000   # 知らせ 1 件の長さ(字)
 REWAKE = 120      # 連絡係を起こしてから、この秒数が過ぎても未読が残っていたら、もう一度起こす
 STALE = 300       # 連絡係の未読が、この秒数より古ければ、メインに知らせる
 BLOCK_MAX = 3     # 連絡係が止まるときに、続けて差し戻す回数の上限(読まないまま回り続けないように)
-ACT, FYI, ASK, DONE = "act", "fyi", "ask", "done"
-# act: ペインが動く必要がある / fyi: 何もしなくてよい / ask: 判断が要る件(メインあて) / done: 連絡係がやったこと(メインあて)
+ACT, FYI, ASK, DONE, JUDGE = "act", "fyi", "ask", "done", "judge"
+# act: ペインが動く必要がある / fyi: 何もしなくてよい / ask: 判断が要る件(メインあて) / done: 連絡係がやったこと(メインあて) / judge: 判断だけのペインの知らせ(メインあて。hook が入れる)
 NAMES = {"連絡係": LIAISON, "liaison": LIAISON, "メイン": MAIN, "main": MAIN}
 CTRL = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 

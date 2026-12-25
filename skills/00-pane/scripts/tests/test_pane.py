@@ -1636,6 +1636,88 @@ check("メインに渡す文: あるカードの仕事を、別のカードの�
       "あるカードの仕事(相手に出す文面の案も)を、別のカードのペインに頼まない" in main_out()
       and "別のカードのペインに頼まない" not in pane_out("36"))
 
+print("== 14. 判断だけのペイン(pane.py open --judge)")
+fj = pn.first_prompt("63", "【更改】回答の案", "急ぎ", judge="項目 2 を済みにしてよいか。", basis="docs/30_課題対応/x.md の 3 章")
+check("判断だけ: 最初の指示は、判断する 1 点と根拠の場所を入れ、導入と作業の代わりに判断だけをさせる(書き出しは、ふつうの指示と同じ)",
+      fj.startswith(common_mod.FIRST_HEAD) and "判断する点: 項目 2 を済みにしてよいか。" in fj and "根拠の場所: docs/30_課題対応/x.md の 3 章。" in fj
+      and "導入と、カードのほかの項目の作業の代わりに、この点だけを判断する" in fj and "まず導入を出す" not in fj and "止まらずに続ける" not in fj
+      and "このペインは閉じてよい" in fj and "聞く点を、出典の原文と文脈と一緒に利用者に見せて止まる" in fj
+      and "追加の指示: 急ぎ" in fj and "案の HTML は、決まった命令で作る。" in fj)
+check("判断だけ: 根拠の場所がなければ、その句を入れない。--judge がなければ、いままでの指示",
+      "根拠の場所: " not in pn.first_prompt("63", "x", judge="済みにしてよいか") and "まず導入を出す" in pn.first_prompt("63", "x", judge="  "))
+hlp = subprocess.run([sys.executable, str(PANE), "open", "--help"], capture_output=True, text=True).stdout
+check("判断だけ: pane.py open に --judge と --basis がある", "--judge" in hlp and "--basis" in hlp)
+shutil.rmtree(STATE / "pane-box", ignore_errors=True)
+common_mod.judge_put("36", t=time.time(), point="項目 2 を済みにしてよいか", sent=False)
+check("判断だけ: 控えを書く・読む。控えのないカードは、ふつうのペイン",
+      common_mod.judge_get("36")["point"] == "項目 2 を済みにしてよいか" and common_mod.judge_get("54") is None and "判断だけのペイン" in hg.judge_note("36")
+      and hg.judge_note("54") == "")
+check("判断だけ: 「閉じてよい」のない返事と、打ち消しの文では、メインに知らせない",
+      not hg.judge_done("36", "記録では決まりませんでした。A か B かを教えてください。") and not hg.judge_done("36", "まだ閉じてよいとは言えません。")
+      and not hg.judge_done("36", "閉じてよいかを、確かめます。") and box.peek("main") == [])
+check("判断だけ: 返事に「閉じてよい」があれば、返事の要点を、メインの箱に入れる(送り主は、そのカード)",
+      hg.judge_done("36", "項目 2 を済みにしました。根拠: 3 章。\nこのペインは閉じてよい。")
+      and [(r["kind"], r["from"]) for r in box.peek("main")] == [("judge", "36")]
+      and "カード 36 番の判断だけのペインが、「閉じてよい」と報告した(判断する点: 項目 2 を済みにしてよいか)。ペインの報告: 項目 2 を済みにしました。" in box.peek("main")[0]["text"])
+check("判断だけ: 同じペインからは、1 回だけ入れる。ふつうのペインの「閉じてよい」は、入れない",
+      not hg.judge_done("36", "このペインは閉じてよい。") and not hg.judge_done("54", "このペインは閉じてよい。") and len(box.peek("main")) == 1)
+_real_cfg = common_mod.config
+try:
+    common_mod.config = lambda: {}
+    off = hg.main_box_note("S14")
+    box.put("main", "カード 36 番の判断だけのペインが、「閉じてよい」と報告した", kind=box.JUDGE, frm="36")
+    box.put("main", "連絡係がやったこと", kind=box.DONE, frm="liaison")
+    common_mod.config = lambda: {"judge": True}
+    on = hg.main_box_note("S14")
+    check("判断だけ: メインに渡す知らせ。設定の judge を選んでいないプロジェクトでは、閉じるかを利用者に聞く",
+          "【00-pane: 判断だけのペインの知らせ】" in off and "閉じるかを利用者に聞く" in off and "利用者に聞かずに" not in off and "連絡係がやったこと" not in off)
+    check("判断だけ: 設定の judge を選んだプロジェクトでは、聞かずに閉じて、1 行で報告する。連絡係がやったこととは、分けて渡す",
+          "利用者に聞かずに `~/.claude/skills/00-pane/scripts/pane.py close <番号>` で閉じ" in on and "1 行で報告する" in on
+          and on.count("判断だけのペインが、「閉じてよい」と報告した") == 1 and "【00-pane: 連絡係がやったこと】" in on)
+    check("判断だけ: メインに発言のたびに渡す例外の文は、設定の judge を選んだプロジェクトだけ",
+          "判断だけのペインは、利用者に確かめずに開いてよい" in hg.judge_rule() and "--judge" in hg.judge_rule()
+          and "利用者がそのペインで発言したあとは、ふつうのペイン" in hg.judge_rule())
+    common_mod.config = lambda: {"judge": "yes"}
+    check("判断だけ: 設定の judge は、true だけが「選んだ」", hg.judge_rule() == "" and not common_mod.judge_on())
+finally:
+    common_mod.config = _real_cfg
+common_mod.judge_put("36", t=time.time(), point="x", sent=False)
+check("判断だけ: 利用者がそのペインで発言したら、ふつうのペインに戻し、メインに知らせる(ふつうのペインでは、何もしない)",
+      hg.judge_user("36") and common_mod.judge_get("36") is None and not hg.judge_user("36") and not hg.judge_user("54")
+      and [r["kind"] for r in box.peek("main")] == ["judge"] and "利用者が発言した。ここからは、ふつうのペイン" in box.peek("main")[0]["text"])
+box.take("main")
+check("判断だけ: 控えを消す(控えのないカードを消しても、何も起きない)", not common_mod.judge_put("36") and common_mod.judge_get("36") is None)
+# hook を通して(仮のプロジェクト)
+(ts / "pane-judge.json").write_text(json.dumps({"36": {"t": time.time(), "point": "項目 1 を済みにしてよいか", "sent": False}}), encoding="utf-8")
+shutil.rmtree(ts / "pane-box", ignore_errors=True)
+j36 = dict(tenv, BOARD_CARD="36", HOOK_GATE_PANES="36")
+_rc, o1 = run("prompt", {"session_id": "J36", "prompt": pn.first_prompt("36", "動ける項目がある", judge="項目 1 を済みにしてよいか")}, env=j36)
+check("判断だけ(hook): 最初の指示の回に、判断だけのペインの文を、担当の文の前に渡す(最初の指示は、利用者の発言と数えない)",
+      "【00-pane: このペインは、判断だけのペイン】" in o1 and o1.index("判断だけのペイン】") < o1.index("番の担当】")
+      and "36" in json.loads((ts / "pane-judge.json").read_text(encoding="utf-8")))
+trj = transcript("(最初の指示)", "項目 1 を済みにしました。根拠: 記録の 2 章。このペインは閉じてよい。", ["Edit"])
+run("stop", {"session_id": "J36", "transcript_path": trj, "last_assistant_message": "このペインは閉じてよい。"}, env=j36)
+mo = main_out()
+check("判断だけ(hook): ペインが「閉じてよい」と言って止まると、メインの次の発言のときに、知らせが渡る(設定を選んでいないので、閉じるかを聞く)",
+      "【00-pane: 判断だけのペインの知らせ】" in mo and "カード 36 番の判断だけのペインが、「閉じてよい」と報告した" in mo and "項目 1 を済みにしました" in mo
+      and "閉じるかを利用者に聞く" in mo and "判断だけのペインは、利用者に確かめずに開いてよい" not in mo)
+check("判断だけ(hook): 知らせは、1 回だけ渡る", "判断だけのペインの知らせ" not in main_out())
+_cfgp = tp / ".claude/00-pane.json"
+_cfg_old = _cfgp.read_text(encoding="utf-8") if _cfgp.exists() else None
+_cfgp.write_text(json.dumps(dict(json.loads(_cfg_old) if _cfg_old else {}, judge=True)), encoding="utf-8")
+_rc, o2 = run("prompt", {"session_id": "J36", "prompt": "やっぱり、項目 1 は残して"}, env=j36)
+mo2 = main_out()
+check("判断だけ(hook): 利用者がそのペインで発言すると、ふつうのペインに戻る(判断だけの文を渡さない)。メインに、そのことが渡る",
+      "判断だけのペイン】" not in o2 and "36" not in json.loads((ts / "pane-judge.json").read_text(encoding="utf-8"))
+      and "カード 36 番の判断だけのペインで、利用者が発言した" in mo2)
+check("判断だけ(hook): 設定の judge を選んだプロジェクトでは、メインに、発言のたびに、例外の文を渡す(開く前に確かめる、の文のすぐあと)",
+      "どのカードを開くかを利用者に確かめる。ただし、判断だけのペインは、利用者に確かめずに開いてよい" in mo2 and "pane.py open <番号> --judge" in main_out())
+if _cfg_old is None:
+    _cfgp.unlink()
+else:
+    _cfgp.write_text(_cfg_old, encoding="utf-8")
+check("判断だけ(hook): 担当のペインには、メインの例外の文を渡さない", "確かめずに開いてよい" not in pane_out("36"))
+
 print("== 決まった並び(layout.py、dummy.py)")
 import layout as lay  # noqa: E402
 import dummy as dm  # noqa: E402
@@ -1798,8 +1880,21 @@ else:
         check("open: 6 つ目からは、新しいタブに開く(メインのウィンドウは、変わらない)",
               rc == 0 and "下の段がいっぱい(5 つ)" in out and len(where6) == 1 and len(shape(main)[1]) == 5 and exact(main)
               and where6[0].split("\t")[1] != tm("display-message", "-p", "-t", main, "#{window_id}"))
+        jstate = Path(env["HOOK_GATE_STATE"]) / "pane-judge.json"
+        check("open: --judge がなければ、判断だけのペインの控えを作らない", not jstate.exists() or "6" not in json.loads(jstate.read_text(encoding="utf-8")))
         pane_py(env, "close", "6", "--force")
         check("close: 別のタブのペインは、いままでどおり閉じる", tm("list-windows", "-F", "#{window_id}").count("@") == 1)
+        rc, out = pane_py(env, "open", "6", "--judge", "項目 1 を済みにしてよいか", "--basis", "記録の 2 章", "--command", "sleep", "900")
+        p6 = [l.split("\t")[1] for l in tm("list-panes", "-a", "-F", "#{@board_card}\t#{pane_id}").splitlines() if l.startswith("6\t")]
+        rc2, out2 = pane_py(env, "list", "--screen", "0")
+        check("open --judge: 判断だけのペインとして開く(控えと、ペインの印。下の段がいっぱいなら、いままでどおり新しいタブ)。一覧に「判断だけ」と出る",
+              rc == 0 and "判断だけのペインとして開いた(判断する点: 項目 1 を済みにしてよいか)" in out and len(p6) == 1
+              and json.loads(jstate.read_text(encoding="utf-8"))["6"]["point"] == "項目 1 を済みにしてよいか"
+              and "@board_judge 1" in tm("show-options", "-p", "-t", p6[0]).replace('"', "")
+              and [l for l in out2.splitlines() if l.startswith("カード 6 番") and "| 判断だけ" in l]
+              and not [l for l in out2.splitlines() if l.startswith("カード 5 番") and "判断だけ" in l])
+        pane_py(env, "close", "6", "--force")
+        check("close: 判断だけのペインを閉じると、控えも消える", "6" not in json.loads(jstate.read_text(encoding="utf-8")))
         rc, out = pane_py(env, "close", "5", "--force")
         check("close: 下の段が 5 等分のときは、区画ごと閉じて、4 等分に戻す",
               rc == 0 and [p["card"] for p in shape(main)[1]] == ["1", "2", "3", "4"] and exact(main))

@@ -61,6 +61,44 @@ def config():
         return {}
 
 
+# ---- 判断だけのペイン(pane.py open --judge)の控え。{番号: {"t": 開いた時刻, "point": 判断する点, "sent": メインに知らせたか}} ----
+JUDGE_FILE = STATE_DIR / "pane-judge.json"
+JUDGE_WORD = "閉じてよい"   # 判断だけのペインが、判断を済ませたときに、返事に書く語(hook が、メインに届ける)
+
+
+def judges():
+    try:
+        d = json.loads(JUDGE_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def judge_get(no):
+    """カード no 番のペインが、判断だけのペインなら、その控え。そうでなければ None。"""
+    v = judges().get(str(no))
+    return v if isinstance(v, dict) else None
+
+
+def judge_put(no, **kw):
+    """控えを書く(あれば、値を足す)。kw がなければ、控えを消す(ふつうのペインに戻す)。消したか・書いたかを返す。"""
+    d = judges()
+    if kw:
+        d[str(no)] = dict(d.get(str(no)) or {}, **kw)
+    elif d.pop(str(no), None) is None:
+        return False
+    JUDGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = JUDGE_FILE.with_name(JUDGE_FILE.name + ".%d.tmp" % os.getpid())
+    tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, JUDGE_FILE)
+    return True
+
+
+def judge_on(cfg=None):
+    """このプロジェクトが、「判断だけのペインは、メインが聞かずに開き、報告を受けたら閉じる」形を選んでいるか(設定の judge)。"""
+    return (config() if cfg is None else cfg).get("judge") is True
+
+
 def backlog_on():
     """Backlog の API を使えるか(環境変数 BACKLOG_BASE_URL、BACKLOG_API_KEY)。"""
     return bool(os.environ.get("BACKLOG_BASE_URL") and os.environ.get("BACKLOG_API_KEY"))

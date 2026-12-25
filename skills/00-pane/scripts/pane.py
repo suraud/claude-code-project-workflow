@@ -6,10 +6,13 @@
 使い方:
   pane.py open <番号> [--note '<このカードだけの追加の指示>'] [--right|--below|--window]
                       [--model <モデル>] [--effort <low|medium|high|xhigh|max>]
+                      [--judge '<判断する点>' [--basis '<根拠の場所>']]
       - カード <番号> の担当のペインを開き、環境変数 BOARD_CARD=<番号> を付けて claude を起動する。フォーカスは動かさない
       - 最初の指示(読むファイル、やること、止まる所、触らないもの)は、このスクリプトが決まった形で渡す。
         やることの最初は、導入(何の件か)。利用者は、その件を初めて見ることがあるため
       - 同じカードのペインがもう開いていたら、開かない
+      - --judge があれば、判断だけのペインとして開く(進め方は pane.md の 2-8 と 3-7)。最初の指示が、その 1 点だけを
+        判断する形に替わる。ペインが「閉じてよい」と報告すると、hook が、メインの箱に入れる(控えは .claude/pane-judge.json)
       - 開いたら、カードを、タスクボードの「対応中」の節へ移す(もとの節の名前は、カードの「戻る先」の行に書く)。
         閉じたら、戻す。利用者が tmux でペインを直接閉じたときは、メインの次の発言のときに、hook が戻す
       - 場所は、メインのウィンドウの決まった並び(layout.py の先頭)の、下の段の、いちばん左の空きの区画。
@@ -114,6 +117,24 @@ FIRST = (
     "進められる項目がなければ、そう報告して止まる(「このペインは閉じてよい」と書く。このペインに戻るように言わない)。"
     "(4) 触らないもの: ほかのカード(気づいたことと、利用者がこのペインで言った、ほかのカードに関わる答え・決定・した事は、"
     "報告に書かずに、" + common.CMD + "/pane.py tell 連絡係 '<カードの番号と中身>' で送る。"
+    "連絡係が開いていないと出たら、報告に、「メインへ:」で始まる 1 行で書く)。Chrome は、自分で新しく作ったタブだけを使う。"
+)
+
+# 判断だけのペイン(pane.py open --judge)の最初の指示。書き出しは、FIRST と同じ(hook が、利用者の発言と見分ける)
+FIRST_JUDGE = (
+    common.FIRST_HEAD + " {no} 番({title})の、次の 1 点だけを判断する担当(判断だけのペイン)。メインのセッションが開いた。"
+    "判断する点: {point}。{basis}"
+    "進め方は、" + common.DOC + " の 3 章のとおり(最初に読む。3-7 が、判断だけのペイン)。"
+    "(1) 読む: " + common.DOC + "、docs/00_前提/タスクボード.md の {no} 番のカード、"
+    "docs/00_前提/タスクボード_経緯.md の {no} 番の節(あれば)、根拠の場所。"
+    "(2) やること: 導入と、カードのほかの項目の作業の代わりに、この点だけを判断する。"
+    "記録で決まれば、カードを直し(最後の動きは card.py move。項目と「次にやること」は Edit)、"
+    "変えた項目と根拠を数行で報告して、返事の終わりに「このペインは" + common.JUDGE_WORD + "」と書く"
+    "(この語のある返事は、スクリプトが、メインに届ける。メインが、このペインを閉じる)。"
+    "記録で決まらなければ、決めずに、聞く点を、出典の原文と文脈と一緒に利用者に見せて止まる(「" + common.JUDGE_WORD + "」とは書かない)。"
+    "利用者がこのペインで発言したら、そのあとは、ふつうの担当のペインとして進める。"
+    "(3) 止まる所: 人に出す、環境を変える、課題管理などに入力する手前では、必ず止まって案を見せる(判断の結果として要るときも、自分ではしない)。"
+    "(4) 触らないもの: ほかのカード(気づいたことは、報告に書かずに、" + common.CMD + "/pane.py tell 連絡係 '<カードの番号と中身>' で送る。"
     "連絡係が開いていないと出たら、報告に、「メインへ:」で始まる 1 行で書く)。Chrome は、自分で新しく作ったタブだけを使う。"
 )
 
@@ -336,10 +357,17 @@ def claude_cmd(name, prompt, model=None, effort=None):
     return cmd + ["-n", name] + ([prompt] if prompt else [])
 
 
-def first_prompt(no, title, note="", extra=None):
-    """最初の指示。extra は、プロジェクトの設定の first_note(そのプロジェクトのどのカードにも足す文)。"""
+def first_prompt(no, title, note="", extra=None, judge=None, basis=None):
+    """最初の指示。extra は、プロジェクトの設定の first_note(そのプロジェクトのどのカードにも足す文)。
+
+    judge(判断する点)があれば、判断だけのペインの指示にする。basis は、根拠の場所。
+    """
     extra = common.config().get("first_note") if extra is None else extra
-    text = FIRST.format(no=no, title=title)
+    if judge and judge.strip():
+        text = FIRST_JUDGE.format(no=no, title=title, point=judge.strip().rstrip("。"),
+                                  basis="根拠の場所: %s。" % basis.strip().rstrip("。") if basis and basis.strip() else "")
+    else:
+        text = FIRST.format(no=no, title=title)
     if extra and str(extra).strip():
         text += " " + str(extra).strip()
     return text + (" 追加の指示: " + note.strip() if note.strip() else "")
@@ -378,7 +406,9 @@ def doing(no, on):
         print("カード %s 番を、「%s」の節%sなかった: %s: %s" % (no, common.DOING, "へ移せ" if on else "から戻せ", type(e).__name__, e))
 
 
-def open_pane(no, note, place, command=None, model=None, effort=None):
+def open_pane(no, note, place, command=None, model=None, effort=None, judge=None, basis=None):
+    """カードのペインを開く。judge(判断する点)があれば、判断だけのペインとして開く(最初の指示が替わり、控えに書く)。"""
+    judge = (judge or "").strip()
     if not os.environ.get("TMUX"):
         print("tmux の外では開けない")
         return 2
@@ -399,7 +429,7 @@ def open_pane(no, note, place, command=None, model=None, effort=None):
     cfg = common.config()
     model, effort = model or cfg.get("model"), effort or cfg.get("effort")
     name = pane_name(no, title)
-    run = command or claude_cmd(name, first_prompt(no, title, note), model, effort)
+    run = command or claude_cmd(name, first_prompt(no, title, note, judge=judge, basis=basis), model, effort)
     full = ["env", "BOARD_CARD=%s" % no, "BOARD_ROOT=%s" % ROOT] + run
     pane = where = None
     if not place and layout.on(cfg):   # 決まった並びの、下の段の空きの区画に開く
@@ -422,6 +452,16 @@ def open_pane(no, note, place, command=None, model=None, effort=None):
     how = "" if command else "。モデル: %s、effort: %s" % (model or "指定なし", effort or "指定なし")
     print("カード %s 番のペインを開いた: %s(場所: %s)。題名: %s%s" % (no, pane, where, name, how))
     print("閉じるとき: %s/pane.py close %s" % (common.CMD, no))
+    try:   # 判断だけのペインかどうかを、控える(前の控えは、消す)
+        if judge:
+            common.judge_put(no, t=time.time(), point=judge[:300], sent=False)
+            tmux("set-option", "-p", "-t", pane, "@board_judge", "1")
+            print("判断だけのペインとして開いた(判断する点: %s)。「%s」の報告は、スクリプトが、メインの次の発言のときに届ける"
+                  % (judge[:80], common.JUDGE_WORD))
+        else:
+            common.judge_put(no)
+    except OSError as e:
+        print("判断だけのペインの控えを書けなかった: %s(「%s」の報告は、メインに届かない。見回りで読む)" % (e, common.JUDGE_WORD))
     doing(no, True)
     if not command:  # 開いたセッションを、メインにする(hook が、メインに「いま進めているカード」を持たせない)
         subprocess.run([sys.executable, str(common.SCRIPTS / "pane_hook.py"), "main", "on"])
@@ -642,7 +682,8 @@ def show_list(screen):
         _, out = tmux("capture-pane", "-p", "-J", "-t", pane, "-S", "-200")
         pct = ctx_pct(out)
         _, state = tmux("display-message", "-p", "-t", pane, "#{@claude_state}")
-        print("カード %s 番: %s %s%s%s%s | %s" % (no, pane, cmd, "(終わっている)" if dead else "",
+        print("カード %s 番: %s %s%s%s%s%s | %s" % (no, pane, cmd, "(終わっている)" if dead else "",
+                                             " | 判断だけ" if common.judge_get(no) else "",
                                              " | " + STATES["idle"] if state.strip() == "idle" else "",
                                              "" if pct is None else " | ctx %d%%" % pct, (card_title(no) or "(カードがない)")[:60]))
         if ctx_note(out):
@@ -835,6 +876,10 @@ def close_pane(no, force=False):
         print("カード %s 番のペイン(%s)を%s" % (no, pane, "閉じた" if rc == 0 else "閉じられなかった"))
     if ok:
         doing(no, False)
+        try:
+            common.judge_put(no)
+        except OSError:
+            pass
     if ok:  # 控えは、閉じたら消す(次に同じカードを開いたペインは、最初から控える)
         try:
             (LOGS / ("%s.jsonl" % no)).unlink()
@@ -852,6 +897,9 @@ def main():
     op = sub.add_parser("open")
     op.add_argument("no")
     op.add_argument("--note", default="")
+    op.add_argument("--judge", default=None, metavar="判断する点",
+                    help="判断だけのペインとして開く(導入と作業の代わりに、この 1 点だけを判断させる)")
+    op.add_argument("--basis", default=None, metavar="根拠の場所", help="--judge のときの、根拠の場所(ファイル、コメントなど)")
     g = op.add_mutually_exclusive_group()
     for flag in ("--right", "--below", "--window"):
         g.add_argument(flag, dest="place", action="store_const", const=flag)
@@ -894,7 +942,7 @@ def main():
     if a.cmd == "liaison":
         return liaison_open(a.command, a.model, a.effort) if a.what == "open" else liaison_close()
     if a.cmd == "open":
-        return open_pane(a.no.lstrip("#"), a.note, a.place, a.command, a.model, a.effort)
+        return open_pane(a.no.lstrip("#"), a.note, a.place, a.command, a.model, a.effort, a.judge, a.basis)
     if a.cmd == "list":
         return show_list(a.screen)
     if a.cmd == "show":

@@ -565,8 +565,10 @@ check("pane.py: 画面からコンテキストの埋まり具合を読む(最後
       pn.ctx_pct("ctx:10k/300k(3%)\n" + SCREEN_LINE % "199k/300k(66%)") == 66 and pn.ctx_pct("何もない画面") is None)
 check("pane.py: 70% 未満と、表示のない画面では、知らせを出さない",
       pn.ctx_note(SCREEN_LINE % "199k/300k(66%)") == "" and pn.ctx_note("") == "")
-check("pane.py: 70% 以上なら、開き直しを勧める 1 行を出す",
-      "83%" in pn.ctx_note(SCREEN_LINE % "249k/300k(83%)") and "新しいペイン" in pn.ctx_note(SCREEN_LINE % "210k/300k(70%)"))
+check("pane.py: 70% 以上なら、1 行を出す(話の途中のペインは、閉じるのを勧めない)",
+      "83%" in pn.ctx_note(SCREEN_LINE % "249k/300k(83%)")
+      and "話の途中のペインは、閉じるのを勧めない" in pn.ctx_note(SCREEN_LINE % "210k/300k(70%)")
+      and "残りが少ない" not in pn.ctx_note(SCREEN_LINE % "210k/300k(70%)"))
 page = '<!doctype html><html><head><title>99_試し 返信案</title></head><body class="x"><h1>返信案</h1></body></html>'
 st1 = pn.stamp(page, "54", "カード54【更改】ログアウト")
 check("pane.py show: 題名と本文の先頭に、カードの番号を入れる(題名の先頭は、プロジェクトのフォルダ名)",

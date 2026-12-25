@@ -425,7 +425,8 @@ def show_list(screen):
     if lp:
         _, out = tmux("capture-pane", "-p", "-J", "-t", lp, "-S", "-200")
         pct, left = ctx_pct(out), len(box.peek(box.LIAISON))
-        print("連絡係: %s%s%s" % (lp, "" if pct is None else " | ctx %d%%" % pct, " | 未読 %d 件" % left if left else ""))
+        print("連絡係: %s%s%s%s" % (lp, " | 許可か選択の画面で止まっている(利用者が、連絡係のタブで答える)" if box.liaison_waiting() else "",
+                                  "" if pct is None else " | ctx %d%%" % pct, " | 未読 %d 件" % left if left else ""))
         if pct is not None and pct >= CTX_WARN:
             print("    ※ コンテキストが %d%%(%d%% 以上)。`%s/pane.py liaison close` で閉じて、`liaison open` で開き直す"
                   "(箱が正本なので、未読から続く)" % (pct, CTX_WARN, common.CMD))

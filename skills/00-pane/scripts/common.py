@@ -176,7 +176,12 @@ def local():
             _failed("プロジェクトだけの点検を読み込まない", "設定の local が、プロジェクトのフォルダの外を指している")
         elif path.is_file():
             if str(path.parent) not in sys.path:
-                sys.path.insert(0, str(path.parent))
+                # skill の scripts のすぐ後ろに入れる。先頭に入れると、プロジェクトの同じ名前のファイル(card.py など)が、
+                # skill の部品の代わりに読み込まれる。点検のファイルが、隣のファイルを読み込むのは、いままでどおりできる
+                here = str(SCRIPTS)
+                if here not in sys.path:
+                    sys.path.insert(0, here)
+                sys.path.insert(sys.path.index(here) + 1, str(path.parent))
             spec = importlib.util.spec_from_file_location("pane_local", path)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)

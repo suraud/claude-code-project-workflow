@@ -59,6 +59,13 @@
   15. メインの発言のたびに、いま開いている担当のペインを、1 行で渡す(見る点 11 と同じ、1 回読んだ tmux の一覧を使う)。
      メインが、ペインを開いたときの覚えで、閉じたペインを、開いていると書かないようにするため(見る点 11 の知らせは、
      閉じたあとの最初の 1 回しか出ない)。ペインがないときと、tmux の一覧を読めなかったときは、分けて渡す
+  16. 連絡係が、許可や選択の画面で止まっているあいだ(ペインの印 @claude_state が waiting)、メインの発言のたびに、
+     そのことを渡す。連絡係は別のタブにいて、止まっても、利用者が気づけないため。印は、30-tmux の skill の hook が付ける
+     (印がない環境では、渡せない。連絡係の箱に古い未読が残ったときの知らせは、いままでどおり出る)
+  17. 担当のペインのカードに、済んでいない項目が 1 つもなく、「次にやること」の行に文があるとき(会議のカードなど)は、
+     「動ける項目が残っていない」と渡さず、「次にやること」の文を渡す。「待ち:」の項目だけが残るカードは、いままでどおり
+  18. 連絡係がカードを書いたあと(道具のあと)は、書き換えたカードの全体だけを渡す。直すところ(board-check.py の実行など)と、
+     「担当のペインでもメインでもない」は渡さない。直すところは、メインの次の発言のときに、メインに渡る
 
 ■ プロジェクトだけの点検
   プロジェクトの scripts/pane_local.py(設定の local で替えられる)に、次の名前の関数を置くと、この hook が呼ぶ。
@@ -642,7 +649,10 @@ def board_note(data):
     changed = [no for no in cards if old and old.get("hash", {}).get(no) != hashes[no]]
     # 書き換えたカードと時刻を残す(担当のペインが、この回にカードを更新したかを見るため)
     touched = {no: t for no, t in ((old or {}).get("touched") or {}).items() if no in cards}
-    touched.update({no: {"t": time.time(), "s": (data or {}).get("session_id")} for no in changed})
+    # 連絡係が書いたカードは、書いたセッションを残さない。残すと、別のセッションが書いているカードとして、メインの直すところから
+    # 3 時間外れる(連絡係は、直すところを受け取らないので、だれにも渡らなくなる)
+    liaison = common.is_liaison()
+    touched.update({no: {"t": time.time(), "s": None if liaison else (data or {}).get("session_id")} for no in changed})
     snap.parent.mkdir(exist_ok=True)
     # ほかの値(focus など)は残す。別のセッションの控えを消さないため
     keep = dict(json.loads(snap.read_text(encoding="utf-8"))) if snap.exists() else {}
@@ -650,7 +660,8 @@ def board_note(data):
     snap.write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
     if not old:
         return ""
-    findings = board_findings((data or {}).get("session_id"))
+    # 連絡係には、直すところを渡さない(board-check.py を実行しない決まりと食い違う)。メインの次の発言のときに、メインに渡る
+    findings = [] if liaison else board_findings((data or {}).get("session_id"))
     if not changed and not findings:
         return ""
     out = []
@@ -667,7 +678,7 @@ def board_note(data):
                     "(報告のあとに渡すと、報告が 2 回になる)。"] + findings
     try:
         sid = (data or {}).get("session_id")
-        if changed and not pane_card() and not is_main(sid) and not saved_focus(sid):
+        if changed and not liaison and not pane_card() and not is_main(sid) and not saved_focus(sid):
             out += ["", f"{TAG}このセッションは、担当のペインでもメインでもない。カードの作業は、メインのセッションで番号を言い、"
                         "担当のペインで進める(1 ペイン 1 カード)。全体の更新(セッションの最初の点検など)なら、このままでよい。"
                         f"tmux の外などで、このセッションで進めるなら `{CMD}/pane_hook.py focus <番号>`。"]
@@ -721,6 +732,10 @@ def main_box_note(sid=None):
                 f"`{CMD}/pane.py list` で連絡係を確かめ、利用者に伝える。\n")
     return out
 
+
+# メインに、発言のたびに渡す(連絡係が止まっているあいだ。見る点 16)
+LIAISON_WAITING = ("【00-pane: 連絡係が、許可か選択の画面で止まっている】連絡係(別のタブ)は、利用者が画面に答えるまで進まない。"
+                   "この回の返事の最初で、利用者に伝える(連絡係のタブを開いて、画面に答えてもらう。メインは、代わりに答えない)。\n")
 
 LIAISON_ROLE = (
     f"【00-pane: このペインは、連絡係】`{CMD}/pane.py inbox` で未読を読み、1 件ずつ、順に処理する。"
@@ -860,6 +875,31 @@ def open_items(no, board=None):
 def my_items(no, board=None):
     """済んでいない項目のうち、利用者が動けるもの(「待ち:」でないもの)。"""
     return [t for t in open_items(no, board) if not re.match(r"(\d+\.\s*)?(\[[^\]]*\]\s*)?待ち[::]", t)]
+
+
+def next_step(no, board=None):
+    """カードの「次にやること」の行の文。行がない・文がないときは、空の文字。"""
+    cur = None
+    for line in Path(board or BOARD).read_text(encoding="utf-8").splitlines():
+        m = re.match(r"- #(\d+) ", line)
+        if m:
+            cur = m.group(1)
+            continue
+        if line.startswith("## "):
+            cur = None
+        if cur == no and line.startswith("  - 次にやること:"):
+            return line[len("  - 次にやること:"):].strip()
+    return ""
+
+
+def next_only(no, board=None):
+    """済んでいない項目が 1 つもなく(「待ち:」の項目もない)、「次にやること」の行に文があるカードなら、その文。ほかは、空の文字。
+
+    会議のカードのように、項目を持たず、残りの仕事を「次にやること」に書くカードがある。そのペインに、
+    「動ける項目が残っていない」と渡さないため。「待ち:」の項目だけが残るカードは、ここでは拾わない
+    (「次にやること」に「〜を待つ」と書いてあるのが普通で、拾うと、待ちだけのカードのペインが止まらなくなる)。
+    """
+    return "" if open_items(no, board) else next_step(no, board)
 
 
 def _snap(snap=None):
@@ -1082,6 +1122,7 @@ def prompt(data):
     pc = pane_card()
     if pc:
         left_items = my_items(pc)
+        todo = next_only(pc)  # 項目のないカードの、「次にやること」の文
         msg = pre + (f"【00-pane: このペインは、カード {pc} 番の担当】進めるのは、このカードの項目だけ(次の候補も、このカードから。項目の番号を添える)。"
                f"ほかのカードは書き換えず、候補にもしない(気づいたことは、報告に書かずに、`{CMD}/pane.py tell 連絡係 '<気づいたこと>'` で送る。"
                "連絡係が開いていないと出たら、利用者への報告に、「メインへ:」で始まる 1 行で書く)。"
@@ -1095,8 +1136,9 @@ def prompt(data):
                f"(`{CMD}/card.py move {pc} '<動き>' --note '<細部>'`。項目と「次にやること」は Edit)。"
                "このペインは、いつ閉じられてもよいようにする(止まるときに hook が確かめる)。書くことがない回は、報告に「カードの更新: 不要(理由)」と 1 行書く。"
                f"進められる項目がなくなったら、「このペインは閉じてよい。続きは、メインで {pc} 番を進めると言う」と報告する(このペインに戻るように言わない)。"
-               + ("" if left_items else "このカードには、利用者が動ける項目が残っていない。そう報告して止まる(ほかのカードには移らない)。")
-               + _extra("pane_note") + "\n" + focus_note(pc))
+               + ("" if left_items or todo else "このカードには、利用者が動ける項目が残っていない。そう報告して止まる(ほかのカードには移らない)。")
+               + _extra("pane_note") + "\n"
+               + (f"カード {pc} 番には、項目がない。残りは、「次にやること」の行: {todo if len(todo) <= 200 else todo[:200] + '…'}" if todo else focus_note(pc)))
     elif is_main(sid):
         try:
             nos = common.open_cards_sure()  # 1 回だけ読み、節を合わせる処理と、渡す行の両方に使う(2 回読むと、間に閉じられて食い違う)
@@ -1112,6 +1154,12 @@ def prompt(data):
             pre += ("【00-pane: タスクボードの「対応中」の節を、開いているペインに合わせた】スクリプトが書き換えた(手で戻さない)。\n- "
                     + "\n- ".join(moved) + "\n")
         pre += open_panes_line(nos)
+        try:
+            if box.liaison_waiting():
+                log("UserPromptSubmit", "liaison-waiting", "", sid)
+                pre += LIAISON_WAITING
+        except Exception:
+            pass
         try:
             pre += main_box_note(sid)
         except Exception:

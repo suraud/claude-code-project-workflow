@@ -136,6 +136,8 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | `mode_<名前>(data)` | `pane_hook.py <名前>` と呼ばれたとき | 終了コード |
 | `board_check_notes(only)` | `board-check.py` の出力の終わり | 出す文の一覧 |
 
+点検のファイルは、隣のファイル(同じフォルダの `.py`)を `import` できる。ただし、skill の部品と同じ名前(`card`、`common`、`box`、`pane`、`pane_hook`)のファイルをそのフォルダに置いても、読み込まれるのは skill の部品(プロジェクトの同じ名前のファイルが、skill の部品の代わりに読み込まれないようにしている)。
+
 点検の読み込みや実行が失敗したときは、道具を止めずに通し、失敗を `.claude/hook-log.jsonl` に残す(`kind` が `local:error` か `<点検の名前>:error` の行)。点検を直したあとは、この記録に失敗が出ていないかを見る。
 
 点検を足すときの置き場所の決め方は、`scripts/pane_hook.py` の先頭にある。

@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1284,6 +1285,130 @@ check("card.py: 連絡係は、担当のペインが開いていないカード�
       x1.returncode == 2 and "担当のペインが開いている" in x1.stdout and x2.returncode == 0 and x3.returncode == 2
       and ab.read_text(encoding="utf-8") == before.replace("- #4 別の節", "- #4 別の節\n  - [ ] 1. 開いていないカード"))
 os.environ.pop("HOOK_GATE_LIAISON", None)
+
+print("== 12. 連絡係が止まっているときの知らせ、項目のないカード、連絡係がカードを書いたあと、同じ名前のファイル")
+T12 = Path(tempfile.mkdtemp(prefix="t12-"))
+tp, ts = T12 / "proj", T12 / "state"
+for sub in ("docs/00_前提", ".claude", "scripts"):
+    (tp / sub).mkdir(parents=True)
+ts.mkdir()
+tb = tp / "docs/00_前提/タスクボード.md"
+tb.write_text(
+    "# タスクボード\n\n## 自分がやる・決める\n\n"
+    "- #36 動ける項目がある\n  - 次にやること: 訂正を知らせる\n  - [ ] 1. 訂正を知らせる\n\n"
+    "- #79 課題を確かめたカード\n  - 課題: PROJ_X-9\n  - 課題の期限日: 9 古い(01/05 09:00 に Backlog で確認)\n"
+    "  - 最後の動き: 2020-01-04 09:00 知らせた\n  - [ ] 1. やる\n\n"
+    "## 相手の回答待ち\n\n"
+    "- #49 待ちだけ\n  - 次にやること: 返事を待つ\n  - [ ] 1. 待ち: 返事\n\n"
+    "## 会議の準備\n\n"
+    "- #47 定例\n  - 次にやること: 会議メモを受け取ってから、決まったことを整理する\n\n"
+    "- #48 項目も、次にやることもない\n  - 場所: 会議室\n\n"
+    "- #50 済み\n  - 次にやること:\n  - [x] 1. 済んだ\n", encoding="utf-8")
+tenv = dict(os.environ, BOARD_ROOT=str(tp), HOOK_GATE_STATE=str(ts))
+m12 = dict(tenv, CLAUDE_CODE_SESSION_ID="M12")
+subprocess.run([sys.executable, str(HOOK), "main", "on"], env=m12, capture_output=True, text=True)
+WAIT = "【00-pane: 連絡係が、許可か選択の画面で止まっている】"
+NONE_LEFT_TEXT = "利用者が動ける項目が残っていない"
+
+
+def main_out(**kw):
+    return run("prompt", {"session_id": "M12", "prompt": "こんにちは"}, env=dict(m12, **kw))[1]
+
+
+def pane_out(no, **kw):
+    return run("prompt", {"session_id": "P" + no, "prompt": "こんにちは"}, env=dict(tenv, BOARD_CARD=no, HOOK_GATE_PANES=no, **kw))[1]
+
+
+# 見る点 16: 連絡係が、許可や選択の画面で止まっている
+stopped = dict(HOOK_GATE_LIAISON="%99", HOOK_GATE_LIAISON_STATE="waiting")
+check("メインの発言のとき: 連絡係が許可や選択の画面で止まっていれば、利用者に伝えるよう渡す。止まっているあいだ、毎回渡す",
+      WAIT in main_out(**stopped) and WAIT in main_out(**stopped) and "この回の返事の最初で、利用者に伝える" in main_out(**stopped))
+check("メインの発言のとき: 連絡係が止まっていなければ(作業中、応答完了、印なし)、渡さない。答えたあとは消える",
+      not [s for s in ("working", "done", "subagent", "") if WAIT in main_out(HOOK_GATE_LIAISON="%99", HOOK_GATE_LIAISON_STATE=s)])
+check("メインの発言のとき: 連絡係が開いていなければ、渡さない",
+      WAIT not in main_out(HOOK_GATE_LIAISON="", HOOK_GATE_LIAISON_STATE="waiting") and WAIT not in main_out())
+rc, out = run("prompt", {"session_id": "L12", "prompt": "こんにちは"}, env=dict(tenv, BOARD_ROLE="liaison", **stopped))
+check("連絡係が止まっている知らせは、メインにだけ渡す(担当のペインと連絡係には渡さない)",
+      WAIT not in pane_out("36", **stopped) and WAIT not in out and "連絡係" in out)
+os.environ["HOOK_GATE_LIAISON"] = "%99"
+check("連絡係が止まっているか(関数): ペインの印を読めなければ、止まっていないと読む", hg.box.liaison_waiting() is False)
+os.environ["HOOK_GATE_LIAISON_STATE"] = "waiting"
+check("連絡係が止まっているか(関数): 印が waiting のときだけ、止まっていると読む", hg.box.liaison_waiting() is True)
+os.environ.pop("HOOK_GATE_LIAISON"), os.environ.pop("HOOK_GATE_LIAISON_STATE")
+x = subprocess.run([sys.executable, str(PANE), "list"], env=dict(m12, **stopped), capture_output=True, text=True)
+y = subprocess.run([sys.executable, str(PANE), "list"], env=dict(m12, HOOK_GATE_LIAISON="%99", HOOK_GATE_LIAISON_STATE="done"),
+                   capture_output=True, text=True)
+check("pane.py list: 連絡係の行に、許可や選択の画面で止まっていることを出す(止まっていなければ、出さない)",
+      "連絡係: %99 | 許可か選択の画面で止まっている" in x.stdout and "連絡係: %99" in y.stdout and "止まっている" not in y.stdout)
+
+# 見る点 17: 項目がなく、「次にやること」だけがあるカード
+out = pane_out("47")
+check("担当のペイン: 項目が 1 つもなく「次にやること」があるカードでは、「残っていない」と渡さず、「次にやること」の文を渡す",
+      NONE_LEFT_TEXT not in out and "カード 47 番には、項目がない。残りは、「次にやること」の行: 会議メモを受け取ってから、決まったことを整理する" in out
+      and "カード 47 番の済んでいない項目" not in out)
+check("担当のペイン: 項目も「次にやること」もないカード、「次にやること」の行が空で項目が済んだカードでは、いままでどおり「残っていない」と渡す",
+      NONE_LEFT_TEXT in pane_out("48") and NONE_LEFT_TEXT in pane_out("50"))
+out = pane_out("49")
+check("担当のペイン: 「待ち:」の項目だけが残るカードでは、「次にやること」があっても、いままでどおり「残っていない」と渡す",
+      NONE_LEFT_TEXT in out and "カード 49 番の済んでいない項目" in out)
+out = pane_out("36")
+check("担当のペイン: 動ける項目があるカードでは、いままでどおり、済んでいない項目を渡す",
+      NONE_LEFT_TEXT not in out and "カード 36 番の済んでいない項目" in out and "項目がない" not in out)
+check("次にやることの文(関数): 行がない・文がない・カードがないときは、空",
+      hg.next_step("47", tb).startswith("会議メモ") and hg.next_step("48", tb) == "" and hg.next_step("50", tb) == ""
+      and hg.next_step("999", tb) == "" and hg.next_only("49", tb) == "" and hg.next_only("47", tb).startswith("会議メモ"))
+
+# 見る点 18: 連絡係がカードを書いたあと
+STALE = "カード 79 番は、最後の動きのあとに Backlog を確かめていない"
+NEITHER = "担当のペインでもメインでもない"
+
+
+def write79(when):
+    t = tb.read_text(encoding="utf-8")
+    tb.write_text(re.sub(r"(- #79 .*?  - 最後の動き: )[^\n]*", lambda m: m.group(1) + when + " 書いた", t, flags=re.S), encoding="utf-8")
+
+
+run("posttool", {"session_id": "S0", "tool_name": "Bash", "tool_input": {"command": "ls"}}, env=tenv)  # 控えを作る
+before79 = main_out()
+write79("2020-01-06 10:00")
+rc, out = run("posttool", {"session_id": "L12", "tool_name": "Bash", "tool_input": {"command": "card.py move 79 書いた"}},
+              env=dict(tenv, BOARD_ROLE="liaison"))
+check("連絡係がカードを書いたあと: 書き換えたカードの全体は渡すが、全体の点検の実行と「担当のペインでもメインでもない」は渡さない",
+      "いま書き換えたカードの全体" in out and "#79" in out and CHECK not in out and NEITHER not in out and "直すところがある" not in out)
+check("連絡係が書いたカードは、書いたセッションを控えに残さない",
+      json.loads((ts / "board-cards.json").read_text(encoding="utf-8"))["touched"]["79"]["s"] is None)
+check("連絡係が書いたカードの直すところは、メインの次の発言のときに、メインに渡る", STALE not in before79 and STALE in main_out())
+write79("2020-01-07 10:00")
+rc, out = run("posttool", {"session_id": "S5", "tool_name": "Bash", "tool_input": {"command": "card.py move 79 書いた"}}, env=tenv)
+check("役割のないセッションがカードを書いたあとは、いままでどおり(直すところと「担当のペインでもメインでもない」を渡し、メインには渡さない)",
+      CHECK + " --force" in out and NEITHER in out and STALE not in main_out())
+write79("2020-01-08 10:00")
+rc, out = run("posttool", {"session_id": "M12", "tool_name": "Bash", "tool_input": {"command": "card.py move 79 書いた"}}, env=m12)
+check("メインがカードを書いたあとは、いままでどおり(直すところを渡す)", STALE in out and NEITHER not in out)
+
+# 同じ名前のファイル: プロジェクトの scripts/ に card.py があっても、skill の card.py を読み込む
+T5 = Path(tempfile.mkdtemp(prefix="t5-"))
+p5, s5 = T5 / "proj", T5 / "state"
+for sub in ("docs/00_前提", ".claude", "scripts"):
+    (p5 / sub).mkdir(parents=True)
+s5.mkdir()
+(p5 / "docs/00_前提/タスクボード.md").write_text("# タスクボード\n\n## 自分がやる・決める\n\n- #5 件\n  - [ ] 1. やる\n", encoding="utf-8")
+for name in ("card", "box", "common"):
+    (p5 / "scripts" / (name + ".py")).write_text('raise RuntimeError("PROJECT-FILE-LOADED")\n', encoding="utf-8")
+(p5 / "scripts/helper_x.py").write_text('VALUE = "SIBLING-OK"\n', encoding="utf-8")
+(p5 / "scripts/pane_local.py").write_text(
+    'import helper_x\n\n\ndef prompt_notes(data):\n    return "LOCAL-" + helper_x.VALUE\n\n\n'
+    'def board_check_notes(only):\n    return ["注意(LOCAL): " + helper_x.VALUE]\n', encoding="utf-8")
+e5 = dict(os.environ, BOARD_ROOT=str(p5), HOOK_GATE_STATE=str(s5), CLAUDE_CODE_SESSION_ID="M5")
+subprocess.run([sys.executable, str(HOOK), "main", "on"], env=e5, capture_output=True, text=True)
+rc, out = run("prompt", {"session_id": "M5", "prompt": "こんにちは"}, env=dict(e5, HOOK_GATE_PANES="5"))
+log5 = s5 / "hook-log.jsonl"
+errs = [x for x in (json.loads(l) for l in log5.read_text(encoding="utf-8").splitlines()) if str(x.get("kind", "")).endswith("error")] if log5.exists() else []
+check("プロジェクトの scripts/ に同じ名前の card.py などがあっても、「対応中」の合わせは skill の部品で動き、点検は隣のファイルを読み込める",
+      "「対応中」の節を、開いているペインに合わせた" in out and "LOCAL-SIBLING-OK" in out and "PROJECT-FILE-LOADED" not in out and not errs
+      and list(common_mod.back_map((p5 / "docs/00_前提/タスクボード.md").read_text(encoding="utf-8"))) == ["5"])
+x = subprocess.run([sys.executable, str(CARD), "move", "5", "動いた", "--no-check"], env=e5, capture_output=True, text=True)
+check("同じ名前のファイルがあっても、card.py の命令は skill の部品で動く", x.returncode == 0 and "PROJECT-FILE-LOADED" not in x.stdout + x.stderr)
 
 n, ok = len(results), sum(results)
 print(f"\n{ok} / {n}")

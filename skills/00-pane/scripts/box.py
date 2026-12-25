@@ -196,6 +196,23 @@ def liaison_pane():
     return None
 
 
+def liaison_waiting():
+    """連絡係が、許可や選択の画面で止まっているか(ペインの印 @claude_state が waiting)。
+
+    印は、30-tmux の skill の hook が付ける。許可に答えると、道具の実行のときに working に戻る。返事のあとの待機の通知では、
+    waiting にならない。連絡係が開いていない、印がない、読めないときは False。
+    試しのときは、環境変数 HOOK_GATE_LIAISON_STATE で替える。
+    """
+    pane = liaison_pane()
+    if not pane:
+        return False
+    fake = os.environ.get("HOOK_GATE_LIAISON_STATE")
+    if fake is not None:
+        return fake.strip() == "waiting"
+    rc, out = tmux("display-message", "-p", "-t", pane, "#{@claude_state}")
+    return rc == 0 and out.strip() == "waiting"
+
+
 def card_pane(no):
     """カード no の担当のペインの番号。開いていなければ None。"""
     return next((p[1] for p in common.card_panes() if p[0] == no and not p[3]), None)

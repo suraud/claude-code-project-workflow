@@ -46,6 +46,7 @@ KEEP = ("@board_slot", "@board_root")        # 区画をダミーに戻すとき
 # 連絡係の色(背景、文字、枠の線)。設定の liaison_style で替える。false で、色を付けない
 STYLE = {"bg": "#020a02", "fg": "#39ff14", "border": "#39ff14"}
 STYLE_OPTS = ("window-style", "window-active-style", "pane-border-style", "pane-active-border-style")
+TITLE_OPT = "@pane_title_style"             # 枠の上の題名の色(ペインの印。30-tmux の skill の枠の書式が読む)
 COLOR = re.compile(r"^(#[0-9a-fA-F]{6}|colou?r\d{1,3}|[a-z]+)$")
 FMT = "\t".join("#{%s}" % x for x in (
     "pane_id", "@board_slot", "@board_dummy", "@board_root", "pane_left", "pane_top",
@@ -333,12 +334,18 @@ def style(cfg=None):
 
 
 def paint(pane, st):
-    """連絡係のペインに、色を付ける(背景、文字、枠の線)。st が None なら、何もしない。"""
+    """連絡係のペインに、色を付ける(背景、文字、枠の線、枠の上の題名)。st が None なら、何もしない。
+
+    題名の色は、ペインの印 TITLE_OPT に書く(枠の線と同じ色)。枠の書式(pane-border-format)がこの印を読む環境
+    (30-tmux の skill の設定)でだけ、題名がその色で出る。読まない環境では、何も変わらない。
+    印は、区画をダミーに戻すとき(release)に、ほかの印と一緒に外れる。
+    """
     if not st or not pane:
         return False
     both = "bg=%s,fg=%s" % (st["bg"], st["fg"])
     for opt, val in zip(STYLE_OPTS, (both, both, "fg=" + st["border"], "fg=" + st["border"])):
         tmux("set-option", "-p", "-t", pane, opt, val)
+    tmux("set-option", "-p", "-t", pane, TITLE_OPT, "fg=" + st["border"])
     return True
 
 

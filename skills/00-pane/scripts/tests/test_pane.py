@@ -1733,11 +1733,15 @@ else:
               rc == 0 and li2["id"] == li["id"] and li2["role"] == "liaison" and li2["dummy"] == "" and exact(main)
               and tm("list-windows", "-F", "#{window_id}").count("@") == 1
               and "window-style bg=#020a02,fg=#39ff14" in opts and "pane-border-style fg=#39ff14" in opts)
+        check("liaison open: 枠の上の題名の色の印(@pane_title_style)を、枠の線と同じ色で付ける(担当のペインとダミーには、付けない)",
+              "@pane_title_style fg=#39ff14" in opts
+              and not any("@pane_title_style" in tm("show-options", "-p", "-t", p["id"]) for p in shape(main)[1]))
         rc, out = pane_py(env, "liaison", "close")
         li3 = shape(main)[0]
         opts = tm("show-options", "-p", "-t", li3["id"])
         check("liaison close: 区画を残して、ダミーに戻す。色と印を外す",
               rc == 0 and li3["id"] == li["id"] and li3["dummy"] == "1" and li3["role"] == "" and "window-style" not in opts and exact(main))
+        check("liaison close: 題名の色の印も外れる(ダミーの題名に、色が残らない)", "@pane_title_style" not in opts)
 
         # ---- いままでの開き方で開いているペインを、並びに入れる ----
         main, env = fresh()
@@ -1775,6 +1779,11 @@ else:
         li = shape(main)[0]
         check("設定の liaison_style が false なら、連絡係に色を付けない",
               li["role"] == "liaison" and "window-style" not in tm("show-options", "-p", "-t", li["id"]))
+        check("設定の liaison_style が false なら、題名の色の印も付けない", "@pane_title_style" not in tm("show-options", "-p", "-t", li["id"]))
+        main, env = fresh({"liaison_style": {"border": "#00ff00"}})
+        pane_py(env, "liaison", "open", "--command", "sleep", "900")
+        check("設定で枠の線の色を替えると、題名の色の印も、同じ色になる",
+              "@pane_title_style fg=#00ff00" in tm("show-options", "-p", "-t", shape(main)[0]["id"]).replace('"', ""))
     finally:
         sock = tm("display-message", "-p", "#{socket_path}")
         tm("kill-server")

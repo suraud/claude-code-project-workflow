@@ -75,7 +75,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | `pane.py list [--screen 行数]` | 開いているペインの一覧 | メイン |
 | `pane.py review [番号]` | 見回り。担当のペインと利用者のやり取りの、読んでいない分を出す | メイン |
 | `pane.py close <番号> [--force]` | ペインを閉じる。カードを、「対応中」の節から戻す | メイン |
-| `pane.py show <HTML>` | HTML の題名と本文の先頭にカードの番号を入れて、開く | 担当のペイン |
+| `pane.py show <HTML> [--changed 句]` | HTML の題名と本文の先頭にカードの番号を入れて、開く。直して開き直したときは、更新の時刻と直した所の行も入れる | 担当のペイン |
 | `pane.py tell <宛先> '<知らせ>' [--fyi] [--ask]` | 知らせを、宛先(連絡係、メイン、カードの番号、`all`)の箱に入れて届ける。利用者は運ばない | どれも(担当のペインは、連絡係あてだけ) |
 | `pane.py inbox [--peek]` | 自分あての未読の知らせを出す | 連絡係 |
 | `pane.py liaison <open\|close>` | 連絡係のペインを、メインの右の区画に開く・閉じる(`pane.py open` が、開いていなければ一緒に開く) | メイン |
@@ -104,6 +104,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
   "liaison_model": "claude-haiku-5-5",
   "layout": true,
   "liaison_style": { "bg": "#020a02", "fg": "#39ff14", "border": "#39ff14" },
+  "main_style": { "bg": "#3d0b4a" },
   "dummy": "sign",
   "name_mark": "自分の名前の一部",
   "issue_key_filter": "PROJ",
@@ -122,6 +123,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | `liaison_model` | 連絡係の claude を起動するときのモデル。なければ、`model` と同じ |
 | `layout` | `false` にすると、メインのウィンドウの決まった並び(`pane.md` の 2-7)を使わない(担当のペインは、`30-tmux` の順か、右に開く。連絡係は、新しいタブに開く)。なければ、使う |
 | `liaison_style` | 連絡係のペインの色(`bg` は背景、`fg` は文字、`border` は枠の線と、枠の上の題名。`#rrggbb` か、tmux の色の名前)。書いた値だけを替える。`false` にすると、色を付けない。なければ、例の値 |
+| `main_style` | メインのペインの地の色(`bg`。`#rrggbb` か、tmux の色の名前)。決まった並びを使うときに付く。`false` にすると、色を付けない(前に付けた色は、外す)。なければ、例の値 |
 | `dummy` | 決まった並びの、空きの区画に出す絵。`sign`(札だけ。真ん中に「Zzz」)、`stars`(星空)、`rain`(文字の雨)、画像のファイルか、画像の入ったフォルダのパス(プロジェクトのフォルダから見たパスでもよい。フォルダのときは、区画ごとに別の画像を選ぶ。読み込みに、macOS の `sips` か、ImageMagick を使う。読めなければ、札)。なければ `sign` |
 | `name_mark` | `board-check.py` が、お知らせの本文にこの文字があれば ★ を付ける。コメントの本文で、この文字が出ている行を、切らずに出す(本文の途中にある自分あての依頼を、落とさないため。引用と CC の行は除く。5 行まで、1 行 300 字まで)。「課題の期限日」の行の担当にこの文字があれば、その課題の期限日も今日の案に数える |
 | `issue_key_filter` | `board-check.py` が、カードにない課題の注意で見る課題キーを、この正規表現で絞る |
@@ -161,6 +163,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 .claude/hook-state.json
 .claude/pane-log/
 .claude/pane-box/
+.claude/pane-shown/
 ```
 
 どのペインがどのカードかは、tmux のペインの印(`@board_card` と、プロジェクトのフォルダの `@board_root`)で持つ。ペインが閉じると、印も消える。

@@ -32,9 +32,11 @@
         材料は 4 つ: やり取りの控え(.claude/pane-log/<番号>.jsonl。担当のペインの hook が書く)、hook が渡した・止めた点
         (.claude/hook-log.jsonl)、カードの最後の動きと次にやること、ペインのいまの画面。
         --all は最初から、--full は長い発言を切らずに出す。閉じたペインの控えは、出したあとに消す
-  pane.py show <HTML のファイル>
+  pane.py show <HTML のファイル> [--changed 句]
       - 担当のペインが、利用者に見せる HTML を開くときに使う。題名(タブの名前)と本文の先頭に、カードの番号を
         入れてから、~/.claude/hooks/report-tab.py open で開く(なければ、OS の既定のブラウザで開く)。
+        同じファイルを直して開き直したときは、前に開いたときの中身(.claude/pane-shown/ の控え)と比べて、番号の下に、
+        更新の時刻と、直した所の見出し(押すと飛ぶ)の行を入れる。--changed で、1 句を添えられる。
         複数のペインが一度に HTML を開くと、どのカードの資料かが分からなくなるため。
         題名は「<プロジェクトのフォルダ名> カード54 <元の題>」、本文の先頭は、ペインの題名と同じ帯。
         何度実行しても同じ結果になる。担当でないセッション(メインなど)では、番号を入れずに開く
@@ -73,6 +75,7 @@ BOARD_CARD があるセッション(担当のペイン)で変わること:
 ペインを開いたセッションは、メインの印が付く(`pane_hook.py main on`)。メインは「いま進めているカード」を持たない。
 """
 import argparse
+import hashlib
 import html as _html
 import json
 import os
@@ -118,9 +121,13 @@ BADGE = re.compile(r'<p data-board-card="[^"]*"[^>]*>.*?</p>', re.S)
 NAME_MAX = 30  # 件名の長さ(字)。枠に入る幅に合わせる
 
 
-def stamp(text, no, label, proj=None):
-    """HTML の題名と本文の先頭に、カードの番号を入れる。もう入っていれば、入れ直すだけ(同じ結果になる)。"""
+def stamp(text, no, label, proj=None, note=""):
+    """HTML の題名と本文の先頭に、カードの番号を入れる。もう入っていれば、入れ直すだけ(同じ結果になる)。
+
+    note は、番号の帯の下に入れる、更新の行(update_note の結果)。前の更新の行は、外してから入れる。
+    """
     proj = proj or ROOT.name
+    text = UPDATE.sub("", text)
     m = re.search(r"<title>(.*?)</title>", text, re.S)
     if m:
         t = re.sub(r"カード\s*\d+\s*", "", m.group(1), count=1).strip()
@@ -130,10 +137,135 @@ def stamp(text, no, label, proj=None):
         text = re.sub(r"(<head[^>]*>)", lambda h: h.group(1) + "<title>%s カード%s</title>" % (proj, no), text, count=1)
     badge = ('<p data-board-card="%s" style="margin:0;padding:6px 16px;background:#1f2937;color:#fff;'
              'font:600 14px/1.5 -apple-system,sans-serif">%s</p>' % (no, _html.escape(label)))
+    badge += note
     text = BADGE.sub("", text)
     if re.search(r"<body[^>]*>", text):
         return re.sub(r"(<body[^>]*>)", lambda b: b.group(1) + badge, text, count=1)
     return badge + text
+
+
+# ---- 開き直したページの、更新の行(直した所が、先頭で分かるようにする) ----
+SHOWN = STATE_DIR / "pane-shown"       # 開いたページの控え(ファイルごと。次に開くときに、比べる)
+UPDATE = re.compile(r'<p data-board-update="[^"]*"[^>]*>.*?</p>', re.S)
+JUMP = re.compile(r' id="board-changed-\d+" data-board-changed="1"')   # 見出しに付けた、飛び先の印
+HEAD = re.compile(r"<h([1-6])\b([^>]*)>(.*?)</h\1\s*>", re.S | re.I)
+HEADS_MAX = 5      # 更新の行に出す、直した所の数(それより多い分は「ほか N か所」)
+HEAD_LEN = 30      # 直した所の見出しの長さ(字)
+
+
+def bare(text):
+    """比べるための中身。番号の帯、更新の行、飛び先の印を外す。"""
+    return JUMP.sub("", UPDATE.sub("", BADGE.sub("", text)))
+
+
+def _plain(s):
+    return re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]*>", "", s))).strip()
+
+
+def sections(text):
+    """ページを、見出しごとに分ける。[(見出しの文, 同じ文の何番目か, 見出しの下の中身)]。最初の見出しより前は、見出しの文が None。"""
+    out, seen, pos, cur = [], {}, 0, None
+    for m in HEAD.finditer(text):
+        out.append((cur, text[pos:m.start()]))
+        cur, pos = _plain(m.group(3)), m.end()
+    out.append((cur, text[pos:]))
+    res = []
+    for name, body in out:
+        n = seen.get(name, 0)
+        seen[name] = n + 1
+        res.append((name, n, re.sub(r"\s+", " ", body).strip()))
+    return res
+
+
+def changed_heads(old, new):
+    """前に開いたときの中身と比べて、変わった所の見出し。[(見出しの文か None, 同じ文の何番目か)](ページの順)。
+
+    見出しの下の中身(次の見出しの手前まで)が違う所と、前になかった見出し。消えただけの所は、入らない。
+    """
+    if not HEAD.search(new):   # 見出しのないページでは、どこかを言えない(更新の時刻だけを出す)
+        return []
+    before = {(n, i): b for n, i, b in sections(old)}
+    return [(n, i) for n, i, b in sections(new) if before.get((n, i)) != b]
+
+
+def mark_heads(text, keys):
+    """変わった所の見出しに、飛び先の印(id)を付ける。(印を付けた中身, [(見出しの文, id か None)])。
+
+    見出しに id がもうあれば、それを使う。最初の見出しより前(None)は、飛び先なしで「ページの先頭」と出す。
+    """
+    want, seen, links, out, pos = set(keys), {}, [], [], 0
+    if (None, 0) in want:
+        links.append(("ページの先頭", None))
+    for k, m in enumerate(HEAD.finditer(text)):
+        name = _plain(m.group(3))
+        n = seen.get(name, 0)
+        seen[name] = n + 1
+        if (name, n) not in want:
+            continue
+        got = re.search(r"""\bid\s*=\s*["']([^"']+)["']""", m.group(2))
+        hid = got.group(1) if got else "board-changed-%d" % (k + 1)
+        if not got:
+            out.append(text[pos:m.start(2)] + ' id="%s" data-board-changed="1"' % hid)
+            pos = m.start(2)
+        links.append((name or "(見出し)", hid))
+    return "".join(out) + text[pos:], links
+
+
+def update_note(when, links, said):
+    """更新の行(HTML)。when は「12/25 14:46」の形。links は mark_heads の結果。said は、ペインが添えた 1 句。"""
+    parts = ["更新 %s" % when]
+    if links:
+        a = []
+        for name, hid in links[:HEADS_MAX]:
+            name = name if len(name) <= HEAD_LEN else name[:HEAD_LEN - 1] + "…"
+            a.append('<a href="#%s" style="color:#92400e">%s</a>' % (_html.escape(hid, quote=True), _html.escape(name))
+                     if hid else _html.escape(name))
+        more = len(links) - HEADS_MAX
+        parts.append("直した所: " + "、".join(a) + ("、ほか %d か所" % more if more > 0 else ""))
+    if said:
+        parts.append(_html.escape(said))
+    return ('<p data-board-update="%s" style="margin:0;padding:6px 16px;background:#fef3c7;color:#78350f;'
+            'font:14px/1.5 -apple-system,sans-serif">%s</p>' % (_html.escape(when, quote=True), " ・ ".join(parts)))
+
+
+def restamp(path, text, no, label, said=None, now=None):
+    """番号の帯を入れ、前に開いたときと中身が違えば、更新の行も入れる。(書き込む中身, ペインに出す文)。
+
+    控え(SHOWN)は、ファイルのパスごと。控えがなければ 1 回目で、更新の行は入れない。中身が同じなら、前の更新の行を
+    そのまま出す(増えない)。違えば、変わった所の見出しを見つけて、更新の行を作り直す。
+    """
+    text = bare(text)
+    now_text = bare(stamp(text, no, label))    # 題名を入れたあとの形で比べる(題名の入れ直しを、更新と数えないため)
+    key = hashlib.sha1(os.path.realpath(str(path)).encode("utf-8")).hexdigest()[:16]
+    keep, meta_file = SHOWN / (key + ".html"), SHOWN / (key + ".json")
+    try:
+        old, meta = keep.read_text(encoding="utf-8"), json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old, meta = None, {}
+    msg = "題名と本文の先頭に、カード %s 番と入れた: %s" % (no, path)
+    if old is not None and old != now_text:
+        meta = {"when": (now or time.strftime("%m/%d %H:%M")).lstrip("0"),
+                "keys": [list(k) for k in changed_heads(old, now_text)], "said": said or ""}
+    elif old is not None and said and meta.get("when"):
+        meta["said"] = said
+    note = ""
+    if meta.get("when"):
+        text, links = mark_heads(text, [tuple(k) for k in meta.get("keys") or []])
+        note = update_note(meta["when"], links, meta.get("said"))
+        where = "、".join("「%s」" % n for n, _ in links) or "見出しからは、分からない"
+        if old != now_text:
+            msg += "\n前に開いたときと中身が違うので、先頭に更新の行を入れた(更新 %s。直した所: %s)。報告に、直した所を書く" % (meta["when"], where)
+            if not said:
+                msg += "(1 句を添えるときは `pane.py show <ファイル> --changed \"…\"`)"
+        else:
+            msg += "\n中身は、前に開いたときと同じ(更新の行は、前のまま: 更新 %s)" % meta["when"]
+    try:
+        SHOWN.mkdir(parents=True, exist_ok=True)
+        keep.write_text(now_text, encoding="utf-8")
+        meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    except OSError as e:
+        msg += "\n(開いたページの控えを書けなかった: %s。次に開いたときに、更新の行が出ない)" % e
+    return stamp(text, no, label, note=note), msg
 
 
 def opener():
@@ -143,8 +275,11 @@ def opener():
     return ["open"] if sys.platform == "darwin" else ["xdg-open"]
 
 
-def show(path, cmd=None):
-    """HTML を開く。担当のペインなら、先に、題名と本文の先頭にカードの番号を入れる。"""
+def show(path, cmd=None, said=None):
+    """HTML を開く。担当のペインなら、先に、題名と本文の先頭にカードの番号を入れる。
+
+    同じファイルを開き直したときに、前と中身が違えば、番号の下に、更新の行(時刻、直した所の見出し、said の 1 句)を入れる。
+    """
     p = Path(path).expanduser()
     if not p.is_file():
         print("ファイルがない: %s" % p)
@@ -152,8 +287,9 @@ def show(path, cmd=None):
     no = (os.environ.get("BOARD_CARD") or "").strip().lstrip("#")
     if no and p.suffix.lower() in (".html", ".htm"):
         label = pane_name(no, card_title(no) or "")
-        p.write_text(stamp(p.read_text(encoding="utf-8"), no, label), encoding="utf-8")
-        print("題名と本文の先頭に、カード %s 番と入れた: %s" % (no, p))
+        text, msg = restamp(p, p.read_text(encoding="utf-8"), no, label, said)
+        p.write_text(text, encoding="utf-8")
+        print(msg)
     return subprocess.run((cmd or opener()) + [str(p)]).returncode
 
 
@@ -334,6 +470,7 @@ def liaison_open(command=None, model=None, effort=None):
     tmux("set-option", "-p", "-t", pane, "@board_role", common.LIAISON)
     tmux("set-option", "-p", "-t", pane, "@board_root", str(ROOT))
     layout.paint(pane, layout.style(cfg))
+    layout.quiet(pane)
     print("連絡係を開いた: %s(場所: %s)。閉じるとき: %s/pane.py liaison close" % (pane, where, common.CMD))
     return 0
 
@@ -363,6 +500,7 @@ def layout_cmd():
         return 1
     if lp:
         layout.paint(lp, layout.style(cfg))
+        layout.quiet(lp)
     print(layout.describe(v) + ("(ズーム中。区画の大きさは、ズームを解いてから pane.py layout で直る)" if v["zoomed"] else ""))
     subprocess.run([sys.executable, str(common.SCRIPTS / "pane_hook.py"), "main", "on"])
     return 0
@@ -729,6 +867,7 @@ def main():
     rv.add_argument("--screen", type=int, default=10, metavar="行数", help="開いているペインの画面の終わりの行数(0 で出さない)")
     sh = sub.add_parser("show")
     sh.add_argument("path")
+    sh.add_argument("--changed", metavar="直した所", help="開き直すときに、更新の行に添える 1 句(例: 図を描き直した)")
     cl = sub.add_parser("close")
     cl.add_argument("no")
     cl.add_argument("--force", action="store_true", help="作業中でも、カードを更新していなくても閉じる")
@@ -759,7 +898,7 @@ def main():
     if a.cmd == "list":
         return show_list(a.screen)
     if a.cmd == "show":
-        return show(a.path)
+        return show(a.path, said=a.changed)
     if a.cmd == "review":
         if os.environ.get("BOARD_CARD"):
             print("見回りは、メインのセッションがやる(このペインは、カード %s 番の担当)" % os.environ["BOARD_CARD"])

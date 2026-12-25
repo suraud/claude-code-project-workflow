@@ -21,6 +21,7 @@
   (ズームを解いたあと、次に pane.py を使うときか、メインの次の発言のときに直す)
 - 大きさを直すのは、区画の数が変わったときと、pane.py layout のときだけ。どの数で直したかを、ウィンドウの
   オプション @board_fixed に控える(利用者が手で変えた大きさを、発言のたびに戻さないため)
+- 並びを作る・確かめるたびに、メインのペインに地の色を付ける(paint_main。設定の main_style で替える・切る)
 - メインのウィンドウに、この並びにないペインがあるときと、ウィンドウが小さいときは、並びを作らない
   (pane.py は、いままでの開き方で開く)。設定(.claude/00-pane.json)の layout を false にすると、並びを使わない
 """
@@ -47,6 +48,11 @@ KEEP = ("@board_slot", "@board_root")        # 区画をダミーに戻すとき
 STYLE = {"bg": "#020a02", "fg": "#39ff14", "border": "#39ff14"}
 STYLE_OPTS = ("window-style", "window-active-style", "pane-border-style", "pane-active-border-style")
 TITLE_OPT = "@pane_title_style"             # 枠の上の題名の色(ペインの印。30-tmux の skill の枠の書式が読む)
+HIDE_OPT = "@claude_hide_done"              # 「応答完了」の印を出さない(ペインの印。30-tmux の skill の書式が読む)
+# メインのペインの地の色。設定の main_style で替える。false で、色を付けない
+MAIN_STYLE = {"bg": "#3d0b4a"}
+MAIN_OPTS = ("window-style", "window-active-style")
+MAIN_MARK = "@board_main_style"             # メインのペインに、このスクリプトが付けた地の色の控え
 COLOR = re.compile(r"^(#[0-9a-fA-F]{6}|colou?r\d{1,3}|[a-z]+)$")
 FMT = "\t".join("#{%s}" % x for x in (
     "pane_id", "@board_slot", "@board_dummy", "@board_root", "pane_left", "pane_top",
@@ -236,6 +242,8 @@ def ensure(say=None, create=True):
     v = settle(scan() or v, force=bool(made))
     if not v["liaison"] or len(v["row"]) < ROW:
         say("決まった並びの区画を、作りきれなかった(ウィンドウに、場所が足りない)")
+    if not os.environ.get("BOARD_CARD") and not common.is_liaison():
+        paint_main(v["main"], main_style())
     return v
 
 
@@ -346,6 +354,59 @@ def paint(pane, st):
     for opt, val in zip(STYLE_OPTS, (both, both, "fg=" + st["border"], "fg=" + st["border"])):
         tmux("set-option", "-p", "-t", pane, opt, val)
     tmux("set-option", "-p", "-t", pane, TITLE_OPT, "fg=" + st["border"])
+    return True
+
+
+def quiet(pane):
+    """連絡係のペインに、「応答完了」の印を出さない印を付ける(色ではないので、色を付けない設定でも付ける)。
+
+    書式がこの印を読む環境(30-tmux の skill の設定)でだけ、効く。入力待ちなど、ほかの印は出る。
+    印は、区画をダミーに戻すとき(release)に、ほかの印と一緒に外れる。
+    """
+    if not pane:
+        return False
+    return tmux("set-option", "-p", "-t", pane, HIDE_OPT, "on")[0] == 0
+
+
+def main_style(cfg=None):
+    """メインのペインの地の色。設定の main_style が false なら None。{"bg"} があれば、その色に替える。"""
+    s = (common.config() if cfg is None else cfg).get("main_style", True)
+    if s is False:
+        return None
+    out = dict(MAIN_STYLE)
+    if isinstance(s, dict) and isinstance(s.get("bg"), str) and COLOR.match(s["bg"]):
+        out["bg"] = s["bg"]
+    return out
+
+
+def paint_main(pane, st):
+    """メインのペインに、地の色を付ける(文字の色と枠の線は、変えない)。付けた・外したら True。
+
+    st が None(色を付けない設定)のときは、前にこのスクリプトが付けた色を外す。
+    ペインが待機中(@claude_state が idle)のあいだは、触らない(30-tmux の skill が、待機中だけ地の色を替えていて、
+    終わったときに、覚えておいた前の色に戻すため)。
+    """
+    if not pane:
+        return False
+    rc, out = tmux("display-message", "-p", "-t", pane, "#{@claude_state}\t#{%s}" % MAIN_MARK)
+    if rc != 0:
+        return False
+    state, _, mark = out.partition("\t")
+    if state == "idle":
+        return False
+    if not st:
+        if not mark:
+            return False
+        for opt in MAIN_OPTS + (MAIN_MARK,):
+            tmux("set-option", "-p", "-u", "-t", pane, opt)
+        return True
+    val = "bg=" + st["bg"]
+    rc, cur = tmux("show-options", "-p", "-v", "-t", pane, MAIN_OPTS[0])
+    if mark == val and rc == 0 and cur.strip() == val:
+        return False
+    for opt in MAIN_OPTS:
+        tmux("set-option", "-p", "-t", pane, opt, val)
+    tmux("set-option", "-p", "-t", pane, MAIN_MARK, val)
     return True
 
 

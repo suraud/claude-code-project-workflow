@@ -640,6 +640,100 @@ x = subprocess.run([sys.executable, "-c", "import sys, pane; sys.exit(pane.show(
                    env=dict(os.environ, BOARD_CARD="36", PYTHONPATH=str(SCRIPTS)), capture_output=True, text=True)
 check("pane.py show: 担当のペインでは、ファイルに番号を入れてから開く", x.returncode == 0 and "<title>99_試し カード36 返信案</title>" in hp.read_text(encoding="utf-8")
       and "カード36【運用】バックアップ" in hp.read_text(encoding="utf-8"))
+# ---- 開き直したページの、更新の行 ----
+up = d / "案.html"
+P1 = ('<!doctype html><html><head><title>99_試し 案</title></head><body><p>前書き</p><h1>案</h1><h2>1. 方針</h2><p>A</p>'
+      '<h2 id="zu">2. 構成図</h2><svg><text>旧</text></svg><h2 class="k">3. 日程</h2><p>1 月</p></body></html>')
+LB = "カード36【運用】バックアップ"
+t1, m1 = pn.restamp(up, P1, "36", LB, now="12/25 14:40")
+check("pane.py show: 1 回目は、番号の帯だけ(更新の行は、入れない)",
+      "data-board-update" not in t1 and 'data-board-card="36"' in t1 and "data-board-changed" not in t1 and "更新" not in m1)
+t1b, m1b = pn.restamp(up, t1, "36", LB, said="何も直していない", now="12/25 14:41")
+check("pane.py show: 中身を直さずに開き直しても、更新の行は出ない", t1b == t1)
+t2, m2 = pn.restamp(up, t1.replace("旧", "新").replace("1 月", "2 月"), "36", LB, said="図を描き直した <1>", now="12/25 14:46")
+check("pane.py show: 直して開き直すと、番号の帯のすぐ下に、更新の行を入れる(時刻、直した所の見出し、添えた 1 句)",
+      re.search(r'data-board-card="36"[^>]*>[^<]*</p><p data-board-update="12/25 14:46"', t2) is not None
+      and "更新 12/25 14:46 ・ 直した所: " in t2 and "図を描き直した &lt;1&gt;</p>" in t2 and t2.count("data-board-update") == 1)
+check("pane.py show: 直した所は、変わった所の手前の見出しで、押すと飛べる(id のある見出しはその id、ない見出しには id を足す)。変わっていない見出しは、出さない",
+      '<a href="#zu" style="color:#92400e">2. 構成図</a>' in t2 and re.search(r'<a href="#(board-changed-\d+)"[^>]*>3\. 日程</a>', t2) is not None
+      and re.search(r'<h2 id="board-changed-\d+" data-board-changed="1" class="k">3\. 日程</h2>', t2) is not None
+      and "1. 方針</a>" not in t2 and "ページの先頭" not in t2 and t2.count("data-board-changed") == 1)
+check("pane.py show: 見つけた直した所を、ペインにも出す(報告に書けるように)",
+      "先頭に更新の行を入れた" in m2 and "直した所: 「2. 構成図」、「3. 日程」" in m2 and "報告に、直した所を書く" in m2)
+t2b, m2b = pn.restamp(up, t2, "36", LB, now="12/25 14:50")
+check("pane.py show: そのまま開き直すと、前の更新の行のまま(増えない。時刻も変わらない)", t2b == t2 and "前に開いたときと同じ" in m2b)
+t3, m3 = pn.restamp(up, t2.replace("<p>A</p>", "<p>B</p>"), "36", LB, now="12/25 15:00")
+check("pane.py show: もう一度直すと、更新の行と飛び先の印を、作り直す(前の分は残らない)",
+      t3.count("data-board-update") == 1 and 'data-board-update="12/25 15:00"' in t3 and "1. 方針</a>" in t3 and "2. 構成図</a>" not in t3
+      and t3.count("data-board-changed") == 1 and "図を描き直した" not in t3 and "--changed" in m3)
+t4, m4 = pn.restamp(up, P1.replace("<p>A</p>", "<p>B</p>").replace("旧", "新"), "36", LB, now="12/25 15:10")
+check("pane.py show: 作り直した HTML(番号の帯も印もない)でも、前に開いた中身と比べて、更新の行を入れる",
+      'data-board-update="12/25 15:10"' in t4 and "3. 日程</a>" in t4 and "2. 構成図</a>" not in t4 and "1. 方針</a>" not in t4)
+up2 = d / "見出しなし.html"
+pn.restamp(up2, "<html><body><p>x</p></body></html>", "36", LB, now="12/25 15:00")
+t5, m5 = pn.restamp(up2, "<html><body><p>y</p></body></html>", "36", LB, now="12/25 15:05")
+check("pane.py show: 見出しのないページは、更新の時刻だけを出す。控えは、ファイルごと(ほかのファイルの更新と混ざらない)",
+      ">更新 12/25 15:05</p>" in t5 and "直した所" not in t5 and "見出しからは、分からない" in m5)
+t6, m6 = pn.restamp(up, t4.replace("<p>前書き</p>", "<p>前書きを直した</p>").replace("<h1>案</h1>", "<h1>案</h1><h2>0. 新しい章</h2><p>n</p>"), "36", LB, now="12/25 15:20")
+check("pane.py show: 最初の見出しより前の直しは「ページの先頭」(飛び先なし)。新しい見出しも、直した所に入る",
+      "直した所: ページの先頭、<a" in t6 and "0. 新しい章</a>" in t6)
+hp2 = d / "開き直す.html"
+hp2.write_text(P1, encoding="utf-8")
+run_show = lambda *more: subprocess.run(
+    [sys.executable, "-c", "import sys, pane; sys.exit(pane.show(sys.argv[1], ['true'], *sys.argv[2:]))", str(hp2), *more],
+    env=dict(os.environ, BOARD_CARD="36", PYTHONPATH=str(SCRIPTS)), capture_output=True, text=True)
+x1 = run_show()
+hp2.write_text(hp2.read_text(encoding="utf-8").replace("1 月", "3 月"), encoding="utf-8")
+x2 = run_show("日程を直した")
+check("pane.py show: 担当のペインが、同じファイルを直して開き直すと、ファイルに更新の行が入る(1 回目は入らない)",
+      x1.returncode == 0 and "更新" not in x1.stdout and x2.returncode == 0 and "先頭に更新の行を入れた" in x2.stdout
+      and "data-board-update" in hp2.read_text(encoding="utf-8") and "日程を直した</p>" in hp2.read_text(encoding="utf-8"))
+x3 = subprocess.run([sys.executable, "-c", "import sys, pane; sys.exit(pane.show(sys.argv[1], ['true']))", str(hp2)],
+                    env={k: v for k, v in dict(os.environ, PYTHONPATH=str(SCRIPTS)).items() if k != "BOARD_CARD"}, capture_output=True, text=True)
+check("pane.py show: 担当のペインでないセッションでは、ファイルを書き換えない(いままでどおり)",
+      x3.returncode == 0 and x3.stdout == "" and hp2.read_text(encoding="utf-8").count("data-board-update") == 1)
+ap = subprocess.run([sys.executable, str(SCRIPTS / "pane.py"), "show", "--help"], capture_output=True, text=True)
+check("pane.py show: --changed で、更新の行に添える 1 句を渡せる", "--changed" in ap.stdout)
+
+# ---- メインのペインの地の色(tmux の呼び出しを、にせものに替えて確かめる) ----
+def fake_main(state, mark, cur):
+    calls = []
+    def f(*a):
+        calls.append(a)
+        if a[0] == "display-message":
+            return 0, "%s\t%s" % (state, mark)
+        if a[0] == "show-options":
+            return 0, cur
+        return 0, ""
+    return f, calls
+import layout as lay  # noqa: E402
+real_tmux = lay.tmux
+try:
+    lay.tmux, calls = fake_main("done", "", "")
+    r1 = lay.paint_main("%1", lay.main_style({}))
+    sets = [c for c in calls if c[0] == "set-option"]
+    check("メインの地の色: 付いていなければ、window-style と window-active-style に地の色だけを付けて、控える(文字の色と枠の線は、変えない)",
+          r1 and ("set-option", "-p", "-t", "%1", "window-style", "bg=#3d0b4a") in sets
+          and ("set-option", "-p", "-t", "%1", "window-active-style", "bg=#3d0b4a") in sets
+          and ("set-option", "-p", "-t", "%1", "@board_main_style", "bg=#3d0b4a") in sets and len(sets) == 3)
+    lay.tmux, calls = fake_main("working", "bg=#3d0b4a", "bg=#3d0b4a")
+    check("メインの地の色: もう付いていれば、何もしない", not lay.paint_main("%1", lay.main_style({})) and not [c for c in calls if c[0] == "set-option"])
+    lay.tmux, calls = fake_main("idle", "bg=#3d0b4a", "bg=#3d0b4a,bg=#26252e")
+    check("メインの地の色: 待機中のあいだは、触らない(待機中の地の色を、上書きしない)",
+          not lay.paint_main("%1", lay.main_style({})) and not lay.paint_main("%1", None) and not [c for c in calls if c[0] == "set-option"])
+    lay.tmux, calls = fake_main("done", "bg=#3d0b4a", "bg=#3d0b4a")
+    r2 = lay.paint_main("%1", lay.main_style({"main_style": False}))
+    check("メインの地の色: 設定の main_style が false なら、前に付けた色と控えを外す",
+          lay.main_style({"main_style": False}) is None and r2
+          and [c[-1] for c in calls if c[:3] == ("set-option", "-p", "-u")] == ["window-style", "window-active-style", "@board_main_style"])
+    lay.tmux, calls = fake_main("done", "", "bg=#000000")
+    check("メインの地の色: 設定が false で、このスクリプトが付けた色でなければ、外さない(利用者が自分で付けた色を消さない)",
+          not lay.paint_main("%1", None) and not [c for c in calls if c[0] == "set-option"])
+    check("メインの地の色: 設定の main_style で色を替えられる(色の形でない値は、使わない)",
+          lay.main_style({"main_style": {"bg": "#101010"}}) == {"bg": "#101010"} and lay.main_style({"main_style": {"bg": "x; rm"}}) == {"bg": "#3d0b4a"})
+finally:
+    lay.tmux = real_tmux
+
 sg = lambda c: hg.show_gate({"tool_name": "Bash", "tool_input": {"command": c}})
 os.environ["BOARD_CARD"] = "54"
 check("hook: 担当のペインが report-tab.py open を直接呼ぶと、pane.py show に回す",
@@ -1801,12 +1895,30 @@ else:
         check("liaison open: 枠の上の題名の色の印(@pane_title_style)を、枠の線と同じ色で付ける(担当のペインとダミーには、付けない)",
               "@pane_title_style fg=#39ff14" in opts
               and not any("@pane_title_style" in tm("show-options", "-p", "-t", p["id"]) for p in shape(main)[1]))
+        check("liaison open: 「応答完了」を出さない印(@claude_hide_done)を付ける(担当のペインとメインには、付けない)",
+              "@claude_hide_done on" in opts and "@claude_hide_done" not in tm("show-options", "-p", "-t", main)
+              and not any("@claude_hide_done" in tm("show-options", "-p", "-t", p["id"]) for p in shape(main)[1]))
+        mo = tm("show-options", "-p", "-t", main).replace('"', "")
+        check("並びを作ると、メインのペインに地の色が付く(連絡係と担当のペインの色は、変わらない)",
+              "window-style bg=#3d0b4a" in mo and "window-active-style bg=#3d0b4a" in mo and "pane-border-style" not in mo
+              and "window-style bg=#020a02,fg=#39ff14" in opts
+              and not any("window-style" in tm("show-options", "-p", "-t", p["id"]) for p in shape(main)[1]))
+        tm("set-option", "-p", "-t", main, "@claude_state", "idle")
+        tm("set-option", "-p", "-t", main, "window-style", "bg=#3d0b4a,bg=#26252e")
+        keep(env)
+        check("メインが待機中のあいだは、地の色を付け直さない(待機中の色のまま)",
+              "window-style bg=#3d0b4a,bg=#26252e" in tm("show-options", "-p", "-t", main).replace('"', ""))
+        tm("set-option", "-p", "-t", main, "@claude_state", "working")
+        keep(env)
+        check("待機中でなくなったあとに、違う色になっていれば、付け直す",
+              "window-style bg=#3d0b4a\n" in tm("show-options", "-p", "-t", main).replace('"', "") + "\n")
         rc, out = pane_py(env, "liaison", "close")
         li3 = shape(main)[0]
         opts = tm("show-options", "-p", "-t", li3["id"])
         check("liaison close: 区画を残して、ダミーに戻す。色と印を外す",
               rc == 0 and li3["id"] == li["id"] and li3["dummy"] == "1" and li3["role"] == "" and "window-style" not in opts and exact(main))
         check("liaison close: 題名の色の印も外れる(ダミーの題名に、色が残らない)", "@pane_title_style" not in opts)
+        check("liaison close: 「応答完了」を出さない印も外れる", "@claude_hide_done" not in opts)
 
         # ---- いままでの開き方で開いているペインを、並びに入れる ----
         main, env = fresh()
@@ -1845,6 +1957,16 @@ else:
         check("設定の liaison_style が false なら、連絡係に色を付けない",
               li["role"] == "liaison" and "window-style" not in tm("show-options", "-p", "-t", li["id"]))
         check("設定の liaison_style が false なら、題名の色の印も付けない", "@pane_title_style" not in tm("show-options", "-p", "-t", li["id"]))
+        check("設定の liaison_style が false でも、「応答完了」を出さない印は付ける(色ではないため)",
+              "@claude_hide_done on" in tm("show-options", "-p", "-t", li["id"]))
+        main, env = fresh({"main_style": False})
+        pane_py(env, "open", "1", "--command", "sleep", "900")
+        check("設定の main_style が false なら、メインのペインに地の色を付けない",
+              shape(main)[1] and "window-style" not in tm("show-options", "-p", "-t", main))
+        main, env = fresh({"main_style": {"bg": "#101010"}})
+        pane_py(env, "open", "1", "--command", "sleep", "900")
+        check("設定の main_style で、メインのペインの地の色を替えられる",
+              "window-style bg=#101010" in tm("show-options", "-p", "-t", main).replace('"', ""))
         main, env = fresh({"liaison_style": {"border": "#00ff00"}})
         pane_py(env, "liaison", "open", "--command", "sleep", "900")
         check("設定で枠の線の色を替えると、題名の色の印も、同じ色になる",

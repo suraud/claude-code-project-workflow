@@ -1410,6 +1410,52 @@ check("プロジェクトの scripts/ に同じ名前の card.py などがあっ
 x = subprocess.run([sys.executable, str(CARD), "move", "5", "動いた", "--no-check"], env=e5, capture_output=True, text=True)
 check("同じ名前のファイルがあっても、card.py の命令は skill の部品で動く", x.returncode == 0 and "PROJECT-FILE-LOADED" not in x.stdout + x.stderr)
 
+print("== 13. ほかのカードが持っている課題キー、カードをまたぐ仕事")
+T13 = Path(tempfile.mkdtemp(prefix="t13-"))
+kb, kh = T13 / "b.md", T13 / "h.md"
+KB = ("# タスクボード\n\n## 自分がやる・決める\n\n"
+      "- #19 削除保護\n  - 課題: PROJ_DEV-1900\n  - 最後の動き: 2020-01-01 09:00 前\n  - [ ] 1. やる\n\n"
+      "- #60 しきい値\n  - 課題: PROJ_DEV-2010、PROJ_ALL-681\n  - [ ] 1. 調べる\n\n"
+      "- #70 まとめを一緒に持つカード\n  - 課題: PROJ_ALL-681\n  - [ ] 1. PROJ_ALL-681 を見る\n\n"
+      "- #80 課題の行がないカード\n  - [ ] 1. やる\n")
+kb.write_text(KB, encoding="utf-8")
+
+
+def card_cmd(*args):
+    return subprocess.run([sys.executable, str(CARD), *args, "--board", str(kb), "--history", str(kh)],
+                          env=dict(os.environ, HOOK_GATE_PANES=""), capture_output=True, text=True)
+
+
+x = card_cmd("move", "19", "60 番の PROJ_DEV-2010 を計画書に載せるよう頼んだ。PROJ_DEV-1901 も確かめた", "--no-check")
+text = kb.read_text(encoding="utf-8")
+check("card.py move: ほかのカードが持っている課題キーは、「課題」の行に足さず、足さなかったことを出す。どのカードにもない課題キーは、いままでどおり足す",
+      x.returncode == 0 and "  - 課題: PROJ_DEV-1900、PROJ_DEV-1901\n" in text
+      and "「課題」の行に足した: PROJ_DEV-1901" in x.stdout
+      and "「課題」の行に足していない: PROJ_DEV-2010(カード 60 番)。ほかのカードが持っている課題のため" in x.stdout)
+x = subprocess.run([sys.executable, str(CARD), "add", "19", "PROJ_ALL-681 の返事を見る", "--board", str(kb)],
+                   env=dict(os.environ, HOOK_GATE_PANES=""), capture_output=True, text=True)
+text = kb.read_text(encoding="utf-8")
+check("card.py add: 複数のカードが持っている課題キーも、足さず、持っているカードの番号を出す",
+      x.returncode == 0 and "PROJ_ALL-681(カード 60・70 番)" in x.stdout and "  - 課題: PROJ_DEV-1900、PROJ_DEV-1901\n" in text)
+check("手で「課題」の行に書いた共有(同じ課題を、複数のカードが持つ)は、そのまま残る",
+      "  - 課題: PROJ_DEV-2010、PROJ_ALL-681\n" in text and "- #70 まとめを一緒に持つカード\n  - 課題: PROJ_ALL-681\n" in text)
+x = subprocess.run([sys.executable, str(CARD), "keys", "--board", str(kb)], env=dict(os.environ, HOOK_GATE_PANES=""), capture_output=True, text=True)
+check("card.py keys: ほかのカードが持っている課題キーは、足さず、カードごとに出す",
+      "足す課題キーはない" in x.stdout and "- 19 番: PROJ_DEV-2010(カード 60 番)、PROJ_ALL-681(カード 60・70 番)" in x.stdout
+      and kb.read_text(encoding="utf-8") == text)
+kd = hg.board_keys_and_due(date(2020, 1, 1), kb)
+check("直すところ: ほかのカードが持っている課題キーは、「課題」の行にないことを、指摘しない", not [x for x in kd if x.startswith("19 番")])
+more = text.replace("  - [ ] 2. PROJ_ALL-681 の返事を見る\n", "  - [ ] 2. PROJ_ALL-681 の返事を見る\n  - [ ] 3. PROJ_DEV-1999 を待つ\n")
+kb.write_text(more, encoding="utf-8")
+kd = hg.board_keys_and_due(date(2020, 1, 1), kb)
+check("直すところ: どのカードにもない課題キーは、いままでどおり指摘する",
+      more != text and [x for x in kd if x.startswith("19 番") and "PROJ_DEV-1999" in x and "PROJ_DEV-2010" not in x and "PROJ_ALL-681" not in x])
+check("ほかのカードの課題キー(関数): 自分のカードの行は数えない",
+      card.other_keys(KB.split("\n"), *card.card_span(KB.split("\n"), "60")) == {"PROJ_DEV-1900": ["19"], "PROJ_ALL-681": ["70"]})
+check("メインに渡す文: あるカードの仕事を、別のカードのペインに頼まない",
+      "あるカードの仕事(相手に出す文面の案も)を、別のカードのペインに頼まない" in main_out()
+      and "別のカードのペインに頼まない" not in pane_out("36"))
+
 n, ok = len(results), sum(results)
 print(f"\n{ok} / {n}")
 sys.exit(0 if ok == n else 1)

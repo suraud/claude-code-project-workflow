@@ -64,6 +64,9 @@
      (印がない環境では、渡せない。連絡係の箱に古い未読が残ったときの知らせは、いままでどおり出る)
   17. 担当のペインのカードに、済んでいない項目が 1 つもなく、「次にやること」の行に文があるとき(会議のカードなど)は、
      「動ける項目が残っていない」と渡さず、「次にやること」の文を渡す。「待ち:」の項目だけが残るカードは、いままでどおり
+  19. メインに、発言のたびに、「あるカードの仕事を、別のカードのペインに頼まない」と渡す(文面が複数のカードにまたがるとき。
+     進め方は pane.md の 2-6)。ほかのカードが持っている課題キーは、「課題」の行にないことを、直すところとして渡さない
+     (card.py も、自動では足さない)
   18. 連絡係がカードを書いたあと(道具のあと)は、書き換えたカードの全体だけを渡す。直すところ(board-check.py の実行など)と、
      「担当のペインでもメインでもない」は渡さない。直すところは、メインの次の発言のときに、メインに渡る
 
@@ -338,9 +341,12 @@ def board_keys_and_due(today=None, board=None):
     from datetime import date
     today = today or date.today()
     bad = []
-    for no, c in board_cards(board).items():
+    cards = board_cards(board)
+    for no, c in cards.items():
         tails = {k.rsplit("-", 1)[1] for k in c["keys"]}
-        miss = sorted({k for k in c["used"] if k not in c["keys"]} | {n for n in c["tails"] if n not in tails} |
+        # ほかのカードが持っている課題は、足すように言わない(card.py も、自動では足さない。持つカードを増やさないため)
+        theirs = set().union(*[x["keys"] for n, x in cards.items() if n != no])
+        miss = sorted({k for k in c["used"] if k not in c["keys"] and k not in theirs} | {n for n in c["tails"] if n not in tails} |
                       {f"[{w}] の課題" for w in c["projects"] if not any(k.startswith(PROJECT_TAG[w]) for k in c["keys"])})
         if miss and c["keys"]:
             bad.append(f"{no} 番: 項目・次にやること・最後の動きに出てくる {'、'.join(miss)} が、「課題」の行にない(board-check.py が返事を見ない)。「課題」の行に足す")
@@ -1178,6 +1184,7 @@ def prompt(data):
                f"開くペインの案は、`{CMD}/board-check.py` の出力の終わりの「今日の案」(期限が明日までのカード)から、上から順に出す。"
                "同じ出力の「今日・明日の会議」に出た会議は、次の候補に必ず入れる(その回の資料がなければ、その会議のカードのペインを開くかを聞く)。"
                "ペインが開いているカードは、メインは直さない(動きは利用者に伝える。直すのは、そのペイン)。"
+               "あるカードの仕事(相手に出す文面の案も)を、別のカードのペインに頼まない(相手やスレッドが同じでも。そのカードのペインを開くかを、利用者に聞く)。"
                f"担当のペインへの、カードの仕事の中身に触れない知らせ(仕組みを直した、ペインの知らせへの事実の返事)は、`{CMD}/pane.py tell <番号> '<知らせ>'` で送る"
                "(利用者の了承も、Enter も要らない。ペインが何もしなくてよい知らせには --fyi。迷うときは付けない)。"
                "作業のやり直しや、カードの中身の判断に触れる一言は、案を利用者に見せ、了承のあとに、そのペインの入力欄に入れる(文の先頭に「【連絡】」を付ける。Enter は、利用者が押す)。"

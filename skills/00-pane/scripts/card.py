@@ -90,16 +90,47 @@ def used_keys(card_lines):
     return used
 
 
-def add_keys(lines, start, end):
-    """「課題」の行に、足りない課題キーを足す。足したキーを返す。「課題」の行がないカードは、触らない。"""
+def other_keys(lines, start, end):
+    """ほかのカード(start〜end の外)の「課題」の行にある課題キー。{課題キー: [カードの番号]}。"""
+    found, number = {}, None
+    for i, l in enumerate(lines):
+        m = re.match(r"- #(\d+) ", l)
+        if m:
+            number = m.group(1)
+        elif l.startswith("## "):
+            number = None
+        elif l.startswith("  - 課題:") and number and not start <= i < end:
+            for k in KEY_RE.findall(l):
+                if number not in found.setdefault(k, []):
+                    found[k].append(number)
+    return found
+
+
+def add_keys(lines, start, end, skipped=None):
+    """「課題」の行に、足りない課題キーを足す。足したキーを返す。「課題」の行がないカードは、触らない。
+
+    ほかのカードの「課題」の行にある課題キーは、足さない(skipped に、「課題キー(カード N 番)」の形で入れる)。
+    ほかのカードの課題に触れただけの文で、課題を持つカードが増えないようにするため(足すと、このカードのペインにも、
+    その課題のコメントが出る)。わざと複数のカードで持つ課題は、手で「課題」の行に書く(手で書いたものは、消さない)。
+    """
     idx = next((i for i in range(start, end) if lines[i].startswith("  - 課題:")), None)
     if idx is None:
         return []
     have = KEY_RE.findall(lines[idx])
+    theirs = other_keys(lines, start, end)
     miss = [k for k in used_keys(lines[start:end]) if k not in have]
+    if skipped is not None:
+        skipped += ["%s(カード %s 番)" % (k, "・".join(theirs[k])) for k in miss if k in theirs]
+    miss = [k for k in miss if k not in theirs]
     if miss:
         lines[idx] = lines[idx].rstrip() + "、" + "、".join(miss)
     return miss
+
+
+def skipped_note(skipped):
+    """ほかのカードの課題なので、「課題」の行に足さなかったことを知らせる 1 行。"""
+    return ("「課題」の行に足していない: %s。ほかのカードが持っている課題のため"
+            "(このカードでも、その課題の返事を見るなら、手で「課題」の行に足す)" % "、".join(skipped))
 
 
 def to_history(no, old, note, history):
@@ -140,7 +171,8 @@ def move(no, text, note, board, history, now=None):
         end += 1
     else:
         lines[idx] = new
-    added = add_keys(lines, start, end)
+    skipped = []
+    added = add_keys(lines, start, end, skipped)
     to_history(no, old, note, history)
     board.write_text("\n".join(lines), encoding="utf-8")
     print("カード %s 番の「最後の動き」を書いた: %s %s" % (no, stamp, text.strip()))
@@ -148,6 +180,8 @@ def move(no, text, note, board, history, now=None):
         print("前の動きは、経緯(%s)の %s 番の節に移した" % (history.name, no))
     if added:
         print("「課題」の行に足した: " + "、".join(added))
+    if skipped:
+        print(skipped_note(skipped))
     return 0
 
 
@@ -331,30 +365,38 @@ def add_item(no, text, board):
     at = (items[-1] if items else last) + 1
     head = "%d. " % (max(nums) + 1) if nums else ("" if items else "1. ")
     lines.insert(at, "  - [ ] " + head + text)
-    added = add_keys(lines, start, end + 1)
+    skipped = []
+    added = add_keys(lines, start, end + 1, skipped)
     board.write_text("\n".join(lines), encoding="utf-8")
     print("カード %s 番に、項目を足した: %s%s" % (no, head, text))
     if added:
         print("「課題」の行に足した: " + "、".join(added))
+    if skipped:
+        print(skipped_note(skipped))
     return 0
 
 
 def keys(board):
     lines = board.read_text(encoding="utf-8").split("\n")
-    out = []
+    out, skips = [], []
     for l in list(lines):
         m = re.match(r"- #(\d+) ", l)
         if not m:
             continue
         start, end = card_span(lines, m.group(1))
-        added = add_keys(lines, start, end)
+        skipped = []
+        added = add_keys(lines, start, end, skipped)
         if added:
             out.append("%s 番: %s" % (m.group(1), "、".join(added)))
+        if skipped:
+            skips.append("%s 番: %s" % (m.group(1), "、".join(skipped)))
     if out:
         board.write_text("\n".join(lines), encoding="utf-8")
         print("「課題」の行に足した\n- " + "\n- ".join(out))
     else:
         print("足す課題キーはない")
+    if skips:
+        print("ほかのカードが持っている課題なので、足していない(そのカードでも返事を見るなら、手で「課題」の行に足す)\n- " + "\n- ".join(skips))
     return 0
 
 

@@ -56,6 +56,9 @@
   11. メインの発言のたびに、タスクボードの「対応中」の節を、開いているペインに合わせる(見張らずに、スクリプトが書き換える)。
      ペインを開く・閉じるときは pane.py が移す・戻すので、ここで拾うのは、利用者が tmux でペインを直接閉じた分。
      tmux の一覧を読めなかったときと、ほかのセッションがタスクボードを書いている最中は、何もしない
+  15. メインの発言のたびに、いま開いている担当のペインを、1 行で渡す(見る点 11 と同じ、1 回読んだ tmux の一覧を使う)。
+     メインが、ペインを開いたときの覚えで、閉じたペインを、開いていると書かないようにするため(見る点 11 の知らせは、
+     閉じたあとの最初の 1 回しか出ない)。ペインがないときと、tmux の一覧を読めなかったときは、分けて渡す
 
 ■ プロジェクトだけの点検
   プロジェクトの scripts/pane_local.py(設定の local で替えられる)に、次の名前の関数を置くと、この hook が呼ぶ。
@@ -393,15 +396,36 @@ def open_pane_cards():
     return common.open_cards()
 
 
-def sync_doing():
+_READ_NOW = object()  # sync_doing に、開いているペインを渡さなかった印(None は「tmux の一覧を読めなかった」に使う)
+
+
+def open_panes_line(nos):
+    """メインに、発言のたびに渡す、いま開いている担当のペインの 1 行(見る点 15)。
+
+    nos は common.open_cards_sure() の結果(番号の集まり。tmux の一覧を読めなかったときは None)。
+    読めなかったときに「ない」と渡すと、開いているペインを、閉じたと書かせるので、分けて渡す。
+    """
+    head = "【00-pane: いま開いている担当のペイン】"
+    if nos is None:
+        return head + f"分からない(tmux の一覧を読めなかった)。ペインのことを書く前に、`{CMD}/pane.py list` で確かめる。\n"
+    tail = "(この発言の時点)。ペインの開閉を返事に書くときは、覚えで書かず、この行を見る。\n"
+    if not nos:
+        return head + "ない" + tail
+    order = sorted(nos, key=lambda n: (0, int(n), "") if n.isdigit() else (1, 0, n))
+    return head + "カード " + "、".join(order) + " 番" + tail
+
+
+def sync_doing(nos=_READ_NOW):
     """タスクボードの「対応中」の節を、開いているペインに合わせる(メインの発言のたび)。したことの文の一覧。
 
     ペインを開く・閉じるときは pane.py が移す・戻す。ここで拾うのは、利用者が tmux でペインを直接閉じた分と、
     この仕組みを入れる前から開いていたペインの分。tmux の一覧を読めなかったとき、ほかのセッションが
     タスクボードを書いている最中のときは、何もしない(次の発言のときに合わせる)。
+    nos は、呼ぶ側が先に読んだ common.open_cards_sure() の結果(渡さなければ、ここで読む)。
     """
     import fcntl
-    nos = common.open_cards_sure()
+    if nos is _READ_NOW:
+        nos = common.open_cards_sure()
     if nos is None or not Path(BOARD).exists():
         return []
     import card
@@ -1075,7 +1099,11 @@ def prompt(data):
                + _extra("pane_note") + "\n" + focus_note(pc))
     elif is_main(sid):
         try:
-            moved = sync_doing()
+            nos = common.open_cards_sure()  # 1 回だけ読み、節を合わせる処理と、渡す行の両方に使う(2 回読むと、間に閉じられて食い違う)
+        except Exception:
+            nos = None
+        try:
+            moved = sync_doing(nos)
         except Exception as e:
             moved = []
             common.ERRORS.append(("「対応中」の節を合わせられなかった", "%s: %s" % (type(e).__name__, e)))
@@ -1083,6 +1111,7 @@ def prompt(data):
             log("UserPromptSubmit", "doing", " / ".join(moved), sid)
             pre += ("【00-pane: タスクボードの「対応中」の節を、開いているペインに合わせた】スクリプトが書き換えた(手で戻さない)。\n- "
                     + "\n- ".join(moved) + "\n")
+        pre += open_panes_line(nos)
         try:
             pre += main_box_note(sid)
         except Exception:

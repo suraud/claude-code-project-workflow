@@ -496,6 +496,59 @@ with contextlib.redirect_stdout(io.StringIO()) as o:
     pn.doing("92", True)
     pn.doing("92", False)
 check("pane.py: ペインを閉じたら、カードを戻す", "へ戻した" in o.getvalue() and common_mod.back_map(pb.read_text(encoding="utf-8")) == {})
+# 見る点 15: メインの発言のたびに、いま開いている担当のペインを 1 行で渡す
+OPEN_HEAD = "【00-pane: いま開いている担当のペイン】"
+
+
+def open_line(out):
+    """hook の出力から、開いているペインの行を取り出す(なければ、空の一覧)。"""
+    if not out.strip():
+        return []
+    return [l for l in json.loads(out)["hookSpecificOutput"]["additionalContext"].split("\n") if l.startswith(OPEN_HEAD)]
+
+
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
+check("メインの発言のとき: ペインが 1 つもなければ、「ない」と 1 行で渡す",
+      open_line(out) == [OPEN_HEAD + "ない(この発言の時点)。ペインの開閉を返事に書くときは、覚えで書かず、この行を見る。"])
+with contextlib.redirect_stdout(io.StringIO()):
+    pn.doing("92", True)
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=dict(menv, HOOK_GATE_PANES="92"))
+check("メインの発言のとき: ペインが 1 つなら、そのカードの番号を 1 行で渡す",
+      len(open_line(out)) == 1 and open_line(out)[0].startswith(OPEN_HEAD + "カード 92 番(この発言の時点)。"))
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=dict(menv, HOOK_GATE_PANES="92, 7, 36"))
+check("メインの発言のとき: ペインが 2 つ以上なら、番号を小さい順に並べて 1 行で渡す",
+      len(open_line(out)) == 1 and open_line(out)[0].startswith(OPEN_HEAD + "カード 7、36、92 番(この発言の時点)。"))
+pb.write_text(pb_was, encoding="utf-8")
+with contextlib.redirect_stdout(io.StringIO()):
+    pn.doing("92", True)
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
+check("ペインを tmux で直接閉じたあとの 1 回目: 「対応中」から戻した知らせと、「ない」の行の両方を渡す",
+      "「対応中」の節を、開いているペインに合わせた" in out and len(open_line(out)) == 1 and open_line(out)[0].startswith(OPEN_HEAD + "ない"))
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
+check("ペインを tmux で直接閉じたあとの 2 回目: 戻した知らせは出ないが、「ない」の行は出る",
+      "開いているペインに合わせた" not in out and len(open_line(out)) == 1 and open_line(out)[0].startswith(OPEN_HEAD + "ない"))
+rc, out = run("prompt", {"session_id": "S-not-main", "prompt": "こんにちは"}, env=dict(os.environ, HOOK_GATE_PANES="92"))
+rc2, out2 = run("prompt", {"session_id": "P92", "prompt": "こんにちは"}, env=dict(os.environ, HOOK_GATE_PANES="92", BOARD_CARD="92"))
+rc3, out3 = run("prompt", {"session_id": "L1", "prompt": "こんにちは"}, env=dict(os.environ, HOOK_GATE_PANES="92", BOARD_ROLE="liaison"))
+check("開いているペインの行は、メインにだけ渡す(メインでないセッション、担当のペイン、連絡係には渡さない)",
+      open_line(out) == [] and open_line(out2) == [] and open_line(out3) == [] and "カード 92 番の担当" in out2 and "連絡係" in out3)
+check("開いているペインの行(関数): tmux の一覧を読めなかったときは、「ない」と書かず、pane.py list で確かめさせる",
+      hg.open_panes_line(None).startswith(OPEN_HEAD + "分からない(tmux の一覧を読めなかった)。") and "ない(この発言" not in hg.open_panes_line(None)
+      and "pane.py list" in hg.open_panes_line(None) and hg.open_panes_line(None).count("\n") == 1
+      and hg.open_panes_line({"10", "9", "a1"}).startswith(OPEN_HEAD + "カード 9、10、a1 番"))
+with contextlib.redirect_stdout(io.StringIO()):
+    pn.doing("92", True)
+sure_was, calls = common_mod.open_cards_sure, []
+common_mod.open_cards_sure = lambda: calls.append(1)  # None を返す(tmux の一覧を読めなかった)
+try:
+    with contextlib.redirect_stdout(io.StringIO()) as o:
+        hg.prompt({"session_id": "M1", "prompt": "こんにちは"})
+finally:
+    common_mod.open_cards_sure = sure_was
+check("メインの発言のとき: tmux の一覧を読めなければ、「分からない」と渡し、「対応中」のカードは戻さない。一覧を読むのは 1 回",
+      len(open_line(o.getvalue())) == 1 and open_line(o.getvalue())[0].startswith(OPEN_HEAD + "分からない")
+      and "開いているペインに合わせた" not in o.getvalue() and list(common_mod.back_map(pb.read_text(encoding="utf-8"))) == ["92"]
+      and calls == [1])
 pb.write_text(pb_was, encoding="utf-8")
 rc, out = run("prompt", {"session_id": "M1", "prompt": "おした"}, env=menv)
 check("メインでは、「押した」を Backlog への登録と読まない", "Backlog に登録した回" not in out and "このセッションはメイン" in out)

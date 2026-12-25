@@ -311,12 +311,14 @@ TAB = "連絡係"
 
 def mark_tab():
     """連絡係のタブの名前に、メインあての「判断が要る件」の未読の数を出す(なければ、名前だけ)。
-    連絡係のペインが、タブにひとつだけのときに限る(ほかのペインと同じタブなら、名前を変えない)。"""
+    連絡係のペインが、タブにひとつだけのときに限る(メインのウィンドウの区画にいるときなど、ほかのペインと同じタブなら、
+    名前を変えない)。(名前を変えたか)。"""
     pane = liaison_pane()
     if not pane:
-        return
+        return False
     rc, out = tmux("display-message", "-p", "-t", pane, "#{window_panes}")
     if rc != 0 or out.strip() != "1":
-        return
+        return False
     n = sum(1 for r in peek(MAIN) if r.get("kind") == ASK)
     tmux("rename-window", "-t", pane, TAB + (" ⚑%d" % n if n else ""))
+    return True

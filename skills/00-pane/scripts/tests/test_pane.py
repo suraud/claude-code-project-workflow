@@ -3,7 +3,9 @@
 
 スクリプトを直したら、必ず通す。新しい点検を足したら、その点検の「当たる形」と「当たらない形」を、ここに足す。
 プロジェクトは、一時フォルダに作った、にせのもの(タスクボード、設定、プロジェクトだけの点検)。控えの置き場も
-一時フォルダに替えるので(HOOK_GATE_STATE)、本物のプロジェクトは読まず、汚さない。tmux と Backlog は使わない。
+一時フォルダに替えるので(HOOK_GATE_STATE)、本物のプロジェクトは読まず、汚さない。Backlog は使わない。
+tmux は、決まった並びの試しだけが使う(切り離したサーバーを立てて、終わったら止める。利用者の tmux には触れない。
+tmux がなければ、その分は飛ばす)。
 """
 import contextlib
 import fcntl
@@ -1455,6 +1457,303 @@ check("ほかのカードの課題キー(関数): 自分のカードの行は数
 check("メインに渡す文: あるカードの仕事を、別のカードのペインに頼まない",
       "あるカードの仕事(相手に出す文面の案も)を、別のカードのペインに頼まない" in main_out()
       and "別のカードのペインに頼まない" not in pane_out("36"))
+
+print("== 決まった並び(layout.py、dummy.py)")
+import layout as lay  # noqa: E402
+import dummy as dm  # noqa: E402
+
+check("並び(関数): 251 桁 × 59 行なら、区画の幅は 83・83・83、連絡係も 83、下の段は 35 行",
+      lay.sizes(251, 59) == {"cell": 83, "last": 83, "bottom": 35, "liaison": 83})
+check("並び(関数): 割り切れない幅は、右端の区画に寄せる", lay.sizes(202, 50) == {"cell": 66, "last": 68, "bottom": 30, "liaison": 68})
+check("並び(関数): 下の段が 4 つのときは、4 等分。連絡係の幅は、変わらない",
+      lay.sizes(251, 59, 4) == {"cell": 62, "last": 62, "bottom": 35, "liaison": 83}
+      and lay.sizes(251, 59, 5) == {"cell": 49, "last": 51, "bottom": 35, "liaison": 83})
+check("並び(関数): 小さいウィンドウでは、並びを作らない", lay.sizes(50, 59) is None and lay.sizes(251, 10) is None)
+check("連絡係の色(関数): 設定がなければ、決まった色", lay.style({}) == {"bg": "#020a02", "fg": "#39ff14", "border": "#39ff14"})
+check("連絡係の色(関数): 設定で替えられる。色でない値は、使わない",
+      lay.style({"liaison_style": {"fg": "#00ff00", "bg": "red,bold; x"}}) == {"bg": "#020a02", "fg": "#00ff00", "border": "#39ff14"})
+check("連絡係の色(関数): 設定が false なら、付けない", lay.style({"liaison_style": False}) is None)
+_keep = {k: os.environ.get(k) for k in ("TMUX", "TMUX_PANE")}
+os.environ.update({"TMUX": "/nowhere,1,0", "TMUX_PANE": "%1"})
+check("並びを使うか(関数): 設定がなければ使う。layout が false なら使わない", lay.on({}) and not lay.on({"layout": False}))
+os.environ.pop("TMUX")
+check("並びを使うか(関数): tmux の外では使わない", not lay.on({}))
+for k, val in _keep.items():
+    os.environ.pop(k, None) if val is None else os.environ.__setitem__(k, val)
+for art in dm.ARTS:
+    draw, _src, _every = dm.choose(art)
+    st = {"seed": 3}
+    sized = all(len(rows) == 35 and all(dm.width(re.sub(r"\x1b\[[0-9;]*m", "", "".join(r))) == 83 for r in rows)
+                for rows in (draw("card", 83, 35, t, st) for t in (0, 0.2, 5)))
+    small = draw("liaison", 20, 4, 0, {"seed": 1})
+    check("ダミー(%s): 区画の桁数と行数ちょうどに描く(小さい区画でも)" % art, sized and len(small) == 4
+          and all(dm.width(re.sub(r"\x1b\[[0-9;]*m", "", "".join(r))) == 20 for r in small))
+check("ダミー: 設定の値から、絵を選ぶ(なければ、札。絵の名前でなければ、画像のパス)",
+      dm.choose(None)[0] is dm.art_sign and dm.choose("rain")[0] is dm.art_rain and dm.choose("stars")[0] is dm.art_stars
+      and dm.choose("pics/a.png")[:2] == (dm.art_image, "pics/a.png"))
+def _plain(rows):
+    return re.sub(r"\x1b\[[0-9;]*m", "", "".join("".join(r) for r in rows))
+
+
+check("ダミー: 札の真ん中に「Zzz」を出し、その下に、何の区画かを書く",
+      "Zzz" in _plain(dm.art_sign("card", 60, 12, 0, {})) and "担当のペインが、ここに開く" in _plain(dm.art_sign("card", 60, 12, 0, {}))
+      and "Zzz" in _plain(dm.art_sign("liaison", 60, 12, 0, {})) and "連絡係は、開いていない" in _plain(dm.art_sign("liaison", 60, 12, 0, {}))
+      and "Zzz" in _plain(dm.art_sign("card", 20, 4, 0, {})))
+check("ダミー: 画像を読めないときは、札を出す",
+      "Zzz" in _plain(dm.art_image("card", 60, 12, 0, {"seed": 0, "src": "/nowhere/a.png"})))
+check("ダミー: 星空と文字の雨にも、何の区画かを書く",
+      "空き ─ 担当のペインが、ここに開く" in _plain(dm.art_stars("card", 60, 12, 0, {"seed": 1}))
+      and "連絡係 ─ 開いていない" in _plain(dm.art_rain("liaison", 60, 12, 0, {"seed": 1})))
+import struct as _st  # noqa: E402
+_px = bytes([0, 0, 255, 0, 255, 0, 0, 0]) + bytes([255, 0, 0, 255, 255, 255, 0, 0])   # 下の行(赤、緑)、上の行(青、白)。行は 4 バイトの倍数
+_bmp = b"BM" + _st.pack("<IHHI", 54 + len(_px), 0, 0, 54) + _st.pack("<IiiHHIIiiII", 40, 2, 2, 1, 24, 0, len(_px), 2835, 2835, 0, 0) + _px
+check("ダミー: BMP の画像を読む(下の行から並ぶ。色は 青・緑・赤 の順)",
+      dm._bmp(_bmp) == (2, 2, [[(0, 0, 255), (255, 255, 255)], [(255, 0, 0), (0, 255, 0)]]) and dm._bmp(b"x") is None)
+_pics = Path(tempfile.mkdtemp(prefix="pics-"))
+for _n in ("b.png", "a.jpg", "memo.txt"):
+    (_pics / _n).write_bytes(b"")
+check("ダミー: フォルダのときは、区画ごとに別の画像を選ぶ(画像でないファイルは、選ばない)",
+      [dm.pick_image(_pics, i).name for i in range(3)] == ["a.jpg", "b.png", "a.jpg"] and dm.pick_image(_pics / "none", 0) is None)
+
+TM = shutil.which("tmux")
+if not TM:
+    print("(tmux がないので、決まった並びを tmux で試す分は、飛ばした)")
+else:
+    SOCK = "pane-test-%d" % os.getpid()
+
+    def tm(*a):
+        r = subprocess.run([TM, "-L", SOCK, "-f", "/dev/null", *a], capture_output=True, text=True)
+        return r.stdout.strip()
+
+    def fresh(cfg=None, cards=4):
+        """切り離した tmux のサーバーと、にせのプロジェクトを作り直す。(メインのペイン, 環境変数)。"""
+        tm("kill-server")
+        proj = Path(tempfile.mkdtemp(prefix="lay-")) / "98_並び"
+        (proj / "docs/00_前提").mkdir(parents=True)
+        (proj / ".claude").mkdir()
+        (proj / "docs/00_前提/タスクボード.md").write_text(
+            "# タスクボード\n\n## 自分がやる・決める\n\n" + "".join("- #%d 【試し】カード %d\n  - [ ] 1. やる\n\n" % (i, i) for i in range(1, cards + 1)),
+            encoding="utf-8")
+        if cfg is not None:
+            (proj / ".claude/00-pane.json").write_text(json.dumps(cfg), encoding="utf-8")
+        tm("new-session", "-d", "-x", "251", "-y", "59", "-s", "t", "sleep 900")
+        main = tm("display-message", "-p", "-t", "t", "#{pane_id}")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HOOK_GATE_") and k not in ("BOARD_CARD", "BOARD_ROLE")}
+        env.update({"TMUX": tm("display-message", "-p", "-t", main, "#{socket_path},#{pid},0"), "TMUX_PANE": main,
+                    "BOARD_ROOT": str(proj), "HOOK_GATE_STATE": str(Path(tempfile.mkdtemp(prefix="laystate-"))),
+                    "CLAUDE_CODE_SESSION_ID": "sess-layout"})
+        return main, env
+
+    def pane_py(env, *a):
+        r = subprocess.run([sys.executable, str(PANE), *a], env=env, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def keep(env):
+        subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import layout; layout.keep()" % str(SCRIPTS)], env=env)
+
+    COLS = ("id", "slot", "dummy", "card", "role", "x", "y", "w", "h")
+
+    def shape(main):
+        """メインのウィンドウの形。(連絡係の区画, 下の段の区画(左から), そのほか, 決まった大きさ, ズーム中か)。"""
+        rows = [dict(zip(COLS, line.split("\t"))) for line in tm(
+            "list-panes", "-t", main, "-F", "\t".join("#{%s}" % x for x in (
+                "pane_id", "@board_slot", "@board_dummy", "@board_card", "@board_role", "pane_left", "pane_top", "pane_width", "pane_height"))).splitlines()]
+        w, h, z = tm("display-message", "-p", "-t", main, "#{window_width}\t#{window_height}\t#{window_zoomed_flag}").split("\t")
+        li = [p for p in rows if p["slot"] == "liaison"]
+        row = sorted((p for p in rows if p["slot"] == "row"), key=lambda p: int(p["x"]))
+        rest = [p for p in rows if p["id"] != main and not p["slot"]]
+        return (li[0] if li else None), row, rest, lay.sizes(int(w), int(h)), z == "1"
+
+    def exact(main):
+        """区画が、決まった大きさちょうどか。"""
+        li, row, _rest, _sz, _z = shape(main)
+        if not li or len(row) < 3:
+            return False
+        w, h, top = (int(x) for x in tm("display-message", "-p", "-t", main, "#{window_width}\t#{window_height}\t#{pane_top}").split("\t"))
+        sz = lay.sizes(w, h, len(row))   # 下の段は、いまの区画の数で等分
+        return bool(int(li["w"]) == sz["liaison"] and int(li["y"]) == top
+                    and [int(p["w"]) for p in row] == [sz["cell"]] * (len(row) - 1) + [sz["last"]]
+                    and all(int(p["h"]) == sz["bottom"] for p in row) and (len(row) != 3 or int(row[2]["x"]) == int(li["x"])))
+
+    try:
+        # ---- 並びを作る、開く、閉じる ----
+        main, env = fresh(cards=6)
+        rc, out = pane_py(env, "layout")
+        li, row, rest, sz, _z = shape(main)
+        check("layout: 区画を 5 つにする(メイン、連絡係の空き、下の段の空きが 3 つ)。大きさは、決まったとおり",
+              rc == 0 and exact(main) and not rest and li["dummy"] == "1" and all(p["dummy"] == "1" for p in row)
+              and "下の段は、空き | 空き | 空き" in out)
+        check("layout: 実行したセッションに、メインの印が付く", "メインにした" in out)
+        ids = [li["id"]] + [p["id"] for p in row]
+        pane_py(env, "layout")
+        li, row, _rest, _sz, _z = shape(main)
+        check("layout: もう一度実行しても、区画は変わらない", [li["id"]] + [p["id"] for p in row] == ids and exact(main))
+        rc, out = pane_py(env, "open", "1", "--command", "sleep", "900")
+        li, row, _rest, _sz, _z = shape(main)
+        check("open: 下の段の、いちばん左の空きの区画に開く(区画のペインは、同じまま。大きさも変わらない)",
+              rc == 0 and row[0]["id"] == ids[1] and row[0]["card"] == "1" and row[0]["dummy"] == "" and exact(main) and "左から 1 番目" in out)
+        check("open: 開いたカードは、「対応中」の節へ移る",
+              "## 対応中" in Path(env["BOARD_ROOT"], "docs/00_前提/タスクボード.md").read_text(encoding="utf-8"))
+        pane_py(env, "open", "2", "--command", "sleep", "900")
+        pane_py(env, "open", "3", "--command", "sleep", "900")
+        li, row, _rest, _sz, _z = shape(main)
+        check("open: 2 つ目、3 つ目は、その右の区画に開く", [p["card"] for p in row] == ["1", "2", "3"] and exact(main))
+        rc, out = pane_py(env, "open", "4", "--command", "sleep", "900")
+        li, row, rest, _sz, _z = shape(main)
+        check("open: 下の段の 3 つが埋まっているときは、右端に区画を足して、4 等分にする(もとの 3 つのペインは、同じまま)",
+              rc == 0 and [p["card"] for p in row] == ["1", "2", "3", "4"] and [p["id"] for p in row[:3]] == ids[1:] and exact(main)
+              and not rest and "4 等分" in out and tm("list-windows", "-F", "#{window_id}").count("@") == 1)
+        rc, out = pane_py(env, "open", "5", "--command", "sleep", "900")
+        check("open: 5 つ目も、下の段に入れて、5 等分にする",
+              rc == 0 and [p["card"] for p in shape(main)[1]] == ["1", "2", "3", "4", "5"] and exact(main) and "5 等分" in out
+              and tm("list-windows", "-F", "#{window_id}").count("@") == 1)
+        rc, out = pane_py(env, "open", "6", "--command", "sleep", "900")
+        where6 = [l for l in tm("list-panes", "-a", "-F", "#{@board_card}\t#{window_id}").splitlines() if l.startswith("6\t")]
+        check("open: 6 つ目からは、新しいタブに開く(メインのウィンドウは、変わらない)",
+              rc == 0 and "下の段がいっぱい(5 つ)" in out and len(where6) == 1 and len(shape(main)[1]) == 5 and exact(main)
+              and where6[0].split("\t")[1] != tm("display-message", "-p", "-t", main, "#{window_id}"))
+        pane_py(env, "close", "6", "--force")
+        check("close: 別のタブのペインは、いままでどおり閉じる", tm("list-windows", "-F", "#{window_id}").count("@") == 1)
+        rc, out = pane_py(env, "close", "5", "--force")
+        check("close: 下の段が 5 等分のときは、区画ごと閉じて、4 等分に戻す",
+              rc == 0 and [p["card"] for p in shape(main)[1]] == ["1", "2", "3", "4"] and exact(main))
+        rc, out = pane_py(env, "close", "2", "--force")
+        li, row, _rest, _sz, _z = shape(main)
+        check("close: 下の段が 4 等分のときは、区画ごと閉じて、3 等分に戻す(残りのペインは、同じまま)",
+              rc == 0 and [p["card"] for p in row] == ["1", "3", "4"] and row[0]["id"] == ids[1] and row[1]["id"] == ids[3] and exact(main))
+        rc, out = pane_py(env, "close", "3", "--force")
+        li, row, _rest, _sz, _z = shape(main)
+        check("close: 下の段が 3 つのときは、区画を残して、中身をダミーに戻す(印も外す。ほかのペインの場所と大きさは、変わらない)",
+              rc == 0 and row[1]["id"] == ids[3] and row[1]["dummy"] == "1" and row[1]["card"] == "" and exact(main)
+              and [p["card"] for p in row] == ["1", "", "4"])
+        pane_py(env, "open", "5", "--command", "sleep", "900")
+        li, row, _rest, _sz, _z = shape(main)
+        check("open: 閉じて空いた区画に、次のペインが開く", [p["card"] for p in row] == ["1", "5", "4"] and row[1]["id"] == ids[3])
+
+        # ---- 直接閉じられた区画を、直す ----
+        tm("kill-pane", "-t", row[1]["id"])
+        keep(env)
+        li, row, _rest, _sz, _z = shape(main)
+        check("直す: 利用者が tmux で直接閉じた区画には、ダミーを足す(大きさは、決まったとおり)",
+              exact(main) and sorted(p["card"] for p in row) == ["", "1", "4"] and sum(p["dummy"] == "1" for p in row) == 1)
+        tm("kill-pane", "-t", [p for p in row if p["card"] == "4"][0]["id"])
+        tm("kill-pane", "-t", li["id"])
+        tm("resize-pane", "-Z", "-t", main)   # 欠けたあとで、メインをズームする(tmux は、ペインを閉じるとズームを解く)
+        keep(env)
+        zoomed = shape(main)[4]
+        tm("resize-pane", "-Z", "-t", main)
+        li, row, _rest, _sz, _z = shape(main)
+        check("直す: ズーム中でも、ズームを解かずに足す。ズームを解くと、決まった大きさになっている",
+              zoomed and not _z and exact(main) and li["dummy"] == "1" and sum(p["dummy"] == "1" for p in row) == 2)
+        for p in row:
+            tm("kill-pane", "-t", p["id"])
+        tm("resize-pane", "-Z", "-t", main)
+        keep(env)
+        zoomed = shape(main)[4]
+        tm("resize-pane", "-Z", "-t", main)
+        check("直す: 下の段が全部なくなっても(ズーム中)、作り直す",
+              zoomed and not shape(main)[4] and exact(main) and all(p["dummy"] == "1" for p in shape(main)[1]))
+        rc, out = pane_py(env, "open", "2", "--command", "sleep", "900")
+        tm("resize-pane", "-Z", "-t", main)
+        rc, out = pane_py(env, "open", "3", "--command", "sleep", "900")
+        zoomed = shape(main)[4]
+        tm("resize-pane", "-Z", "-t", main)
+        check("open: メインのウィンドウがズーム中でも、ズームを解かずに、区画に開く",
+              rc == 0 and zoomed and [p["card"] for p in shape(main)[1]] == ["2", "3", ""] and exact(main))
+        pane_py(env, "open", "1", "--command", "sleep", "900")
+        tm("resize-pane", "-Z", "-t", main)
+        rc, out = pane_py(env, "open", "4", "--command", "sleep", "900")
+        zoomed = shape(main)[4]
+        tm("resize-pane", "-Z", "-t", main)
+        uneven = not exact(main)
+        run("prompt", {"session_id": "sess-layout", "prompt": "こんにちは"}, env)
+        check("open: ズーム中に 4 つ目を開いても、ズームを解かない。ズームを解いたあと、メインの次の発言のときに、4 等分に直る",
+              rc == 0 and zoomed and uneven and [p["card"] for p in shape(main)[1]] == ["2", "3", "1", "4"] and exact(main))
+        tm("kill-pane", "-t", shape(main)[1][3]["id"])
+        run("prompt", {"session_id": "sess-layout", "prompt": "こんにちは"}, env)
+        check("直す: 4 等分のときに、直接閉じられたら、メインの次の発言のときに、3 等分に直る",
+              [p["card"] for p in shape(main)[1]] == ["2", "3", "1"] and exact(main))
+        tm("resize-pane", "-t", main, "-y", "30")
+        run("prompt", {"session_id": "sess-layout", "prompt": "こんにちは"}, env)
+        check("直す: 区画の数が変わっていなければ、利用者が手で変えた大きさを、発言のたびに戻さない", not exact(main))
+        pane_py(env, "open", "4", "--command", "sleep", "900")
+        check("open: 区画の数が変わったら、大きさを、決まったとおりに直す", len(shape(main)[1]) == 4 and exact(main))
+        tm("resize-pane", "-Z", "-t", main)
+        rc, out = pane_py(env, "close", "4", "--force")
+        zoomed = shape(main)[4]
+        tm("resize-pane", "-Z", "-t", main)
+        check("close: ズーム中に、4 等分から閉じても、3 等分に直して、ズームを戻す",
+              rc == 0 and zoomed and [p["card"] for p in shape(main)[1]] == ["2", "3", "1"] and exact(main))
+        pane_py(env, "close", "1", "--force")
+
+        row = shape(main)[1]
+        tm("kill-pane", "-t", row[2]["id"])
+        rc, out = run("prompt", {"session_id": "sess-layout", "prompt": "こんにちは"}, env)
+        row = shape(main)[1]
+        check("hook: メインの発言のときに、直接閉じられた区画へ、ダミーを足す",
+              "いま開いている担当のペイン】カード 2、3 番" in out and exact(main) and [p["card"] for p in row] == ["2", "3", ""])
+        tm("kill-pane", "-t", row[2]["id"])
+        run("prompt", {"session_id": "sess-other", "prompt": "こんにちは"}, env)
+        check("hook: メインでないセッションの発言では、区画を足さない", len(shape(main)[1]) == 2)
+        keep(env)
+
+        # ---- 連絡係 ----
+        li = shape(main)[0]
+        rc, out = pane_py(env, "liaison", "open", "--command", "sleep", "900")
+        li2 = shape(main)[0]
+        opts = tm("show-options", "-p", "-t", li2["id"]).replace('"', "")
+        check("liaison open: メインの右の区画に開く(新しいタブを作らない)。色を付ける",
+              rc == 0 and li2["id"] == li["id"] and li2["role"] == "liaison" and li2["dummy"] == "" and exact(main)
+              and tm("list-windows", "-F", "#{window_id}").count("@") == 1
+              and "window-style bg=#020a02,fg=#39ff14" in opts and "pane-border-style fg=#39ff14" in opts)
+        rc, out = pane_py(env, "liaison", "close")
+        li3 = shape(main)[0]
+        opts = tm("show-options", "-p", "-t", li3["id"])
+        check("liaison close: 区画を残して、ダミーに戻す。色と印を外す",
+              rc == 0 and li3["id"] == li["id"] and li3["dummy"] == "1" and li3["role"] == "" and "window-style" not in opts and exact(main))
+
+        # ---- いままでの開き方で開いているペインを、並びに入れる ----
+        main, env = fresh()
+        root = env["BOARD_ROOT"]
+        old1 = tm("split-window", "-d", "-h", "-t", main, "-P", "-F", "#{pane_id}", "sleep 900")
+        old2 = tm("new-window", "-d", "-P", "-F", "#{pane_id}", "sleep 900")
+        oldl = tm("new-window", "-d", "-P", "-F", "#{pane_id}", "sleep 900")
+        for pane, key, val in ((old1, "@board_card", "1"), (old2, "@board_card", "2"), (oldl, "@board_role", "liaison")):
+            tm("set-option", "-p", "-t", pane, key, val)
+            tm("set-option", "-p", "-t", pane, "@board_root", root)
+        rc, out = pane_py(env, "open", "3", "--command", "sleep", "900")
+        check("open: メインのウィンドウに、並びにないペインがあるときは、並びを作らず、いままでの開き方で開く(理由と、並べ直す命令を出す)",
+              rc == 0 and "並びにないペインがある" in out and "pane.py layout" in out and not shape(main)[1])
+        tm("resize-pane", "-Z", "-t", main)
+        rc, out = pane_py(env, "layout")
+        li, row, rest, _sz, zoomed = shape(main)
+        check("layout: 別の場所で開いている連絡係と担当のペインを、区画に入れる(ペインは、同じまま。開いた順に、左から)",
+              rc == 0 and li["id"] == oldl and [p["id"] for p in row[:2]] == [old1, old2] and row[2]["card"] == "3" and not rest)
+        check("layout: ズーム中だったら、並べ直したあとに、ズームを戻す", zoomed)
+        tm("resize-pane", "-Z", "-t", main)
+        check("layout: 入れたあとは、タブが 1 つになり、大きさは決まったとおり。連絡係に色が付く",
+              tm("list-windows", "-F", "#{window_id}").count("@") == 1 and exact(main)
+              and "window-style bg=#020a02,fg=#39ff14" in tm("show-options", "-p", "-t", oldl).replace('"', ""))
+        tm("split-window", "-d", "-t", main, "sleep 900")
+        rc, out = pane_py(env, "layout")
+        check("layout: このプロジェクトのものでないペインがあるときは、並べ直さず、理由を出す", rc == 1 and "並びにないペインがある" in out)
+
+        # ---- 設定 ----
+        main, env = fresh({"layout": False})
+        rc, out = pane_py(env, "open", "1", "--command", "sleep", "900")
+        check("設定の layout が false なら、いままでの開き方で開く(区画を作らない)",
+              rc == 0 and not shape(main)[0] and not shape(main)[1] and "1" in tm("list-panes", "-a", "-F", "#{@board_card}").split())
+        main, env = fresh({"liaison_style": False})
+        pane_py(env, "liaison", "open", "--command", "sleep", "900")
+        li = shape(main)[0]
+        check("設定の liaison_style が false なら、連絡係に色を付けない",
+              li["role"] == "liaison" and "window-style" not in tm("show-options", "-p", "-t", li["id"]))
+    finally:
+        sock = tm("display-message", "-p", "#{socket_path}")
+        tm("kill-server")
+        if sock and "pane-test-" in sock:   # 止めたサーバーのソケットのファイルを、残さない
+            with contextlib.suppress(OSError):
+                os.unlink(sock)
 
 n, ok = len(results), sum(results)
 print(f"\n{ok} / {n}")

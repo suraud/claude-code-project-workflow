@@ -12,8 +12,12 @@
       - 同じカードのペインがもう開いていたら、開かない
       - 開いたら、カードを、タスクボードの「対応中」の節へ移す(もとの節の名前は、カードの「戻る先」の行に書く)。
         閉じたら、戻す。利用者が tmux でペインを直接閉じたときは、メインの次の発言のときに、hook が戻す
-      - 場所は、30-tmux の skill があれば、その決まりの順(右、右の下、左の下、…、7 つ目から新しいタブ)。
-        なければ、右に開く
+      - 場所は、メインのウィンドウの決まった並び(layout.py の先頭)の、下の段の、いちばん左の空きの区画。
+        下の段の 3 つが埋まっているときは、右端に区画を足して、4 等分にする(5 つ目は、5 等分)。6 つ目からは、新しいタブ。
+        メインのウィンドウがズーム中でも、ズームを解かずに開く
+      - 場所を引数で指定したとき、決まった並びにできないとき(メインのウィンドウに並びにないペインがある、
+        ウィンドウが小さい)、設定の layout が false のときは、いままでの開き方: 30-tmux の skill があれば、
+        その決まりの順(右、右の下、左の下、…、7 つ目から新しいタブ)。なければ、右に開く
       - ペインの題名(枠の上に出る)は「カード63【区分】件名」の形にする。claude を `-n 名前` で起動して付ける
         (Claude Code が題名を会話の要約で付け直すので、tmux の側で付けても残らない)。番号を先頭にするのは、
         ペインが狭いと、題名の後ろが切れるため。件名のかっこ書きは落とす
@@ -37,6 +41,8 @@
   pane.py close <番号> [--force]
       - カード <番号> のペインを閉じる(このスクリプトで開いたペインだけ)。利用者に言われたときに使う。
         閉じる前に、そのペインの、読んでいないやり取りを出す(見回り)。
+        決まった並びの区画にあるペインは、区画を残して、中身をダミーに戻す(ほかのペインの場所と大きさは、変わらない)。
+        下の段が 4 等分・5 等分のときは、区画ごと閉じて、残りを等分に直す
         作業中のペインと、最後に止まったときにカードを更新していないペインは、閉じない(--force で閉じる)
   pane.py tell <宛先> '<知らせ>' [--fyi] [--ask]
       - 知らせを、宛先の箱(ファイル)に入れる。利用者は運ばない。宛先は、連絡係、メイン、カードの番号、all(開いているペインの全部)
@@ -44,14 +50,20 @@
       - メインと連絡係は、カードの仕事の中身に触れない知らせを、担当のペインに送れる。ペインが何もしなくてよい知らせには
         --fyi を付ける(ペインを起こさない。次に動くときに、hook が渡す)。付けなければ、止まっているペインを起こす
         (利用者がそのペインを見ているとき、入力欄に書きかけがあるときは、起こさない。次の発言のときに、hook が渡す)
-      - 連絡係は、やったことを、メインに 1 行で残す。判断が要る件は、処理せずに --ask でメインに残す(連絡係のタブに印が出る)
+      - 連絡係は、やったことを、メインに 1 行で残す。判断が要る件は、処理せずに --ask でメインに残す(連絡係が別のタブにあるときは、タブに印が出る)
       - 入力欄に入れるのは、決まった 1 行だけ。知らせの本文は、入力欄に送らない(しくみは box.py の先頭)
   pane.py inbox [--peek]
       - 自分あての未読の知らせを出して、読んだことにする(--peek は、読んだことにしない)。連絡係が使う。
         担当のペインとメインには hook が渡すので、ふつうは使わない
   pane.py liaison <open|close>
-      - 連絡係のペインを、新しいタブに開く・閉じる。1 プロジェクトに 1 つ。pane.py open が、開いていなければ一緒に開く
+      - 連絡係のペインを、メインの右の区画に開く・閉じる(決まった並びを使わないときは、新しいタブ)。
+        1 プロジェクトに 1 つ。pane.py open が、開いていなければ一緒に開く
         (設定の liaison を false にすると、開かない)。コンテキストが埋まったら、閉じて開き直す(箱が正本なので、未読から続く)
+      - 連絡係のペインには、色を付ける(背景、文字、枠の線。設定の liaison_style で替える。false で、付けない)
+  pane.py layout
+      - メインのウィンドウを、決まった並び(上の段にメインと連絡係、下の段に担当のペインが 3 つ)にする。メインが、最初に実行する。
+        空いている区画には、ダミーのペイン(dummy.py)を置く。別のタブなどで開いている連絡係と担当のペインは、区画に入れる
+        (ペインの中の会話は、そのまま続く)。区画の大きさも、決まった大きさに直す。何度実行してもよい
 
 BOARD_CARD があるセッション(担当のペイン)で変わること:
   - card.py は、そのカードだけを書ける。続けて実行する board-check.py は、そのカードの課題だけを確かめる
@@ -73,6 +85,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import card  # noqa: E402
 import box  # noqa: E402
+import layout  # noqa: E402
 
 ROOT, BOARD, STATE_DIR = common.ROOT, common.BOARD, common.STATE_DIR
 OPEN = Path.home() / ".claude/skills/30-tmux/scripts/tmux-open.sh"
@@ -249,7 +262,20 @@ def open_pane(no, note, place, command=None, model=None, effort=None):
     model, effort = model or cfg.get("model"), effort or cfg.get("effort")
     name = pane_name(no, title)
     run = command or claude_cmd(name, first_prompt(no, title, note), model, effort)
-    pane, where, err = split(name, ["env", "BOARD_CARD=%s" % no, "BOARD_ROOT=%s" % ROOT] + run, place)
+    full = ["env", "BOARD_CARD=%s" % no, "BOARD_ROOT=%s" % ROOT] + run
+    pane = where = None
+    if not place and layout.on(cfg):   # 決まった並びの、下の段の空きの区画に開く
+        v = layout.ensure(print)
+        if v and not layout.free(v):   # 下の段がいっぱい。区画を 1 つ足して、等分にする(上限まで)
+            v = layout.grow(v) or v
+        slot = layout.free(v)
+        if slot and layout.take(slot["id"], full, name):
+            pane, where = slot["id"], "下の段の、左から %d 番目(下の段は %d 等分)" % (v["row"].index(slot) + 1, len(v["row"]))
+        elif v:
+            place = "--window"
+            print("下の段がいっぱい(%d つ)なので、新しいタブに開く" % len(v["row"]))
+    if not pane:
+        pane, where, err = split(name, full, place)
     if not pane:
         print("ペインを開けなかった: " + err)
         return 1
@@ -276,7 +302,7 @@ LIAISON_FIRST = (
 
 
 def liaison_open(command=None, model=None, effort=None):
-    """連絡係のペインを、新しいタブに開く。もう開いていれば、何もしない。"""
+    """連絡係のペインを、メインの右の区画に開く(決まった並びを使わないときは、新しいタブ)。もう開いていれば、何もしない。"""
     if not os.environ.get("TMUX"):
         print("tmux の外では、連絡係を開けない(担当のペインは、気づいたことを、報告に「メインへ:」で書く)")
         return 2
@@ -290,14 +316,53 @@ def liaison_open(command=None, model=None, effort=None):
     cfg = common.config()
     model, effort = model or cfg.get("liaison_model") or cfg.get("model"), effort or cfg.get("effort")
     run = command or claude_cmd(box.TAB, LIAISON_FIRST, model, effort)
-    pane, where, err = split(box.TAB, ["env", "BOARD_ROLE=%s" % common.LIAISON, "BOARD_ROOT=%s" % ROOT] + run, "--window")
+    full = ["env", "BOARD_ROLE=%s" % common.LIAISON, "BOARD_ROOT=%s" % ROOT] + run
+    pane = where = None
+    if layout.on(cfg):   # 決まった並びの、メインの右の区画に開く
+        v = layout.ensure(print)
+        slot = v["liaison"] if v else None
+        if slot and slot["dummy"] and layout.take(slot["id"], full, box.TAB):
+            pane, where = slot["id"], "メインの右"
     if not pane:
-        print("連絡係を開けなかった: " + err)
-        return 1
+        pane, where, err = split(box.TAB, full, "--window")
+        if not pane:
+            print("連絡係を開けなかった: " + err)
+            return 1
+        tmux("rename-window", "-t", pane, box.TAB)
     tmux("set-option", "-p", "-t", pane, "@board_role", common.LIAISON)
     tmux("set-option", "-p", "-t", pane, "@board_root", str(ROOT))
-    tmux("rename-window", "-t", pane, box.TAB)
+    layout.paint(pane, layout.style(cfg))
     print("連絡係を開いた: %s(場所: %s)。閉じるとき: %s/pane.py liaison close" % (pane, where, common.CMD))
+    return 0
+
+
+def _shut(pane):
+    """ペインを閉じる。決まった並びの区画にあるペインは、区画を残して、中身をダミーに戻す
+    (下の段の区画が 3 つより多いときは、区画ごと閉じて、残りを等分に直す)。(0 なら、閉じた)。"""
+    done = layout.leave(pane)
+    if done is not None:
+        return 0 if done else 1
+    return tmux("kill-pane", "-t", pane)[0]
+
+
+def layout_cmd():
+    """メインのウィンドウを、決まった並びにする。開いている連絡係と担当のペインは、区画に入れる。"""
+    if os.environ.get("BOARD_CARD") or common.is_liaison():
+        print("並びを作るのは、メインのセッション")
+        return 2
+    cfg = common.config()
+    if not layout.on(cfg):
+        print("決まった並びは、使わない(%s)" % ("設定の layout が false" if cfg.get("layout", True) is False else "tmux の外"))
+        return 2
+    lp = box.liaison_pane()
+    cards = sorted(((p[0], p[1]) for p in panes() if not p[3]), key=lambda c: int(re.sub(r"\D", "", c[1]) or 0))
+    v = layout.adopt(print, lp, cards)
+    if v is None:
+        return 1
+    if lp:
+        layout.paint(lp, layout.style(cfg))
+    print(layout.describe(v) + ("(ズーム中。区画の大きさは、ズームを解いてから pane.py layout で直る)" if v["zoomed"] else ""))
+    subprocess.run([sys.executable, str(common.SCRIPTS / "pane_hook.py"), "main", "on"])
     return 0
 
 
@@ -310,7 +375,7 @@ def liaison_close():
         print("連絡係は、開いていない")
         return 1
     left = len(box.peek(box.LIAISON))
-    rc, _ = tmux("kill-pane", "-t", pane)
+    rc = _shut(pane)
     print("連絡係(%s)を%s%s" % (pane, "閉じた" if rc == 0 else "閉じられなかった",
                              "。未読の知らせが %d 件、箱に残っている(次に開いた連絡係が読む)" % left if left else ""))
     return 0 if rc == 0 else 1
@@ -322,8 +387,8 @@ def _deliver(to, kind):
         ok, why = box.wake_liaison()
         return "連絡係が読む" if ok else "連絡係を起こせなかった(%s)。箱には入っている" % why
     if to == box.MAIN:
-        box.mark_tab()
-        return "メインが、次に利用者と話す回に読む" + ("(連絡係のタブに、印を出した)" if kind == box.ASK else "")
+        shown = box.mark_tab()
+        return "メインが、次に利用者と話す回に読む" + ("(連絡係のタブに、印を出した)" if kind == box.ASK and shown else "")
     if kind == box.FYI:
         return "カード %s 番のペインが、次に動くときに届く(起こさない)" % to
     ok, why = box.poke(box.card_pane(to) or "")
@@ -425,7 +490,7 @@ def show_list(screen):
     if lp:
         _, out = tmux("capture-pane", "-p", "-J", "-t", lp, "-S", "-200")
         pct, left = ctx_pct(out), len(box.peek(box.LIAISON))
-        print("連絡係: %s%s%s%s" % (lp, " | 許可か選択の画面で止まっている(利用者が、連絡係のタブで答える)" if box.liaison_waiting() else "",
+        print("連絡係: %s%s%s%s" % (lp, " | 許可か選択の画面で止まっている(利用者が、連絡係のペインで答える)" if box.liaison_waiting() else "",
                                   "" if pct is None else " | ctx %d%%" % pct, " | 未読 %d 件" % left if left else ""))
         if pct is not None and pct >= CTX_WARN:
             print("    ※ コンテキストが %d%%(%d%% 以上)。`%s/pane.py liaison close` で閉じて、`liaison open` で開き直す"
@@ -601,7 +666,7 @@ def close_pane(no, force=False):
     review(only=no, screen=0, drop_closed=False)  # 閉じる前に、読んでいないやり取りを出す(見回り)
     ok = True
     for _, pane, _, _ in have:
-        rc, _ = tmux("kill-pane", "-t", pane)
+        rc = _shut(pane)
         ok = ok and rc == 0
         print("カード %s 番のペイン(%s)を%s" % (no, pane, "閉じた" if rc == 0 else "閉じられなかった"))
     if ok:
@@ -648,6 +713,7 @@ def main():
     tl.add_argument("--ask", action="store_true", help="判断が要る件(メインあて。処理せずに残す)")
     ib = sub.add_parser("inbox", help="自分あての未読の知らせを出す")
     ib.add_argument("--peek", action="store_true", help="読んだことにしない")
+    sub.add_parser("layout", help="メインのウィンドウを、決まった並びにする")
     lz = sub.add_parser("liaison", help="連絡係のペインを開く・閉じる")
     lz.add_argument("what", choices=["open", "close"])
     lz.add_argument("--model", default=None)
@@ -658,6 +724,8 @@ def main():
         return tell(a.to, a.text, a.fyi, a.ask)
     if a.cmd == "inbox":
         return inbox(a.peek)
+    if a.cmd == "layout":
+        return layout_cmd()
     if a.cmd == "liaison":
         return liaison_open(a.command, a.model, a.effort) if a.what == "open" else liaison_close()
     if a.cmd == "open":

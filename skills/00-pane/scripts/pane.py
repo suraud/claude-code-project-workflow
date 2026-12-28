@@ -286,7 +286,7 @@ def restamp(path, text, no, label, said=None, now=None):
         note = update_note(meta["when"], links, meta.get("said"))
         where = "、".join("「%s」" % n for n, _ in links) or "見出しからは、分からない"
         if old != now_text:
-            msg += "\n前に開いたときと中身が違うので、先頭に更新の行を入れた(更新 %s。直した所: %s)。報告に、直した所を書く" % (meta["when"], where)
+            msg += "\n前に開いたときと中身が違うので、先頭に更新の行を入れた(更新 %s。直した所: %s)。報告の「HTML を見てほしい」の 1 行に、直した所を 1 句で添える" % (meta["when"], where)
             if not said:
                 msg += "(1 句を添えるときは `pane.py show <ファイル> --changed \"…\"`)"
         else:
@@ -307,6 +307,11 @@ def opener():
     return ["open"] if sys.platform == "darwin" else ["xdg-open"]
 
 
+# HTML を開いた、その時に渡す、報告の書き方(pane.md の 4 章。hook の役割の文と同じ中身)
+SHOW_RULE = ("この回のターミナルの報告に書くのは、「HTML を見てほしい」の 1 行と、答えてほしい点(HTML と同じ番号で、1 点 1 行)だけ。"
+             "HTML に書いた中身を、繰り返さない(次の候補と、仕組みが読む行は、いままでどおり書く)")
+
+
 def show(path, cmd=None, said=None):
     """HTML を開く。担当のペインなら、先に、題名と本文の先頭にカードの番号を入れる。
 
@@ -323,6 +328,7 @@ def show(path, cmd=None, said=None):
         text, msg = restamp(p, p.read_text(encoding="utf-8"), no, label, said)
         p.write_text(text, encoding="utf-8")
         print(msg)
+        print(SHOW_RULE)
     rc = subprocess.run((cmd or opener()) + [str(p)]).returncode
     if rc == 0 and no and p.suffix.lower() in (".html", ".htm"):
         common.tab_add(no, p)   # ペインを閉じるときに、このタブも閉じる(close_pane)

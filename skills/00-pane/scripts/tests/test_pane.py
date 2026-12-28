@@ -187,6 +187,10 @@ tr = transcript("36 番を進めて", ok_reply, tools=["ls"])
 rc, out = run("stop", {"session_id": sid, "transcript_path": tr, "last_assistant_message": ok_reply})
 pend = json.loads((STATE / "hook-pending.json").read_text(encoding="utf-8"))
 check("決まりどおりの返事では、何も控えない", rc == 0 and out.strip() == "" and sid not in pend)
+abc_reply = "済みました。\n\n**次の候補**(カード 36 番の中から)\n\nA. 項目 19: 案を作る\nB. 項目 20: 日程を確かめる"
+tr = transcript("36 番を進めて", abc_reply, tools=["ls"])
+check("次の候補を英大文字で並べた返事(「A. 項目 19: …」)は、出し忘れと読まない",
+      hg.NO_NEXT not in hg.reply_findings({"session_id": sid, "transcript_path": tr, "last_assistant_message": abc_reply}))
 for name, reply in [("「〜ますか。」で終わる問い", "直しました。\n\n年始まで伏せますか。"),
                     ("「大丈夫ですか。」で終わる問い", "案を開きました。\n\nこの案のまま投稿して大丈夫ですか。"),
                     ("「教えてください。」で終わるお願い", "図を開きました。\n\n分かりにくい所があれば教えてください。")]:
@@ -236,6 +240,12 @@ check("「カードの 19 番」「21 番の項目」を拾う", hg.other_card_c
 check("「候補がなくなった」と書けば当たらない", hg.other_card_candidates(none1, "36", brd) == [])
 check("「候補がなくなりました」も同じ", hg.other_card_candidates(none2, "36", brd) == [])
 check("進めているカードがなければ当たらない", hg.other_card_candidates(bad1, None, brd) == [])
+abc_bad1 = "返事がほしいこと\n1. 文面は、この案でよいか(ア: よい、イ: 直す)\n\n次の候補\nA. 項目 14: 報告\nB. 19 番 項目 13: 10:00 に確かめる\nC. カード 21 番を進める"
+abc_bad2 = "**次の候補**\n\n| # | カードと項目 | 中身 |\n|---|---|---|\n| A | 36 番 項目 14 | 報告 |\n| B | 19 番 | 確かめる |\n"
+abc_good = "返事がほしいこと\n1. 文面は、この案でよいか(ア: よい、イ: 直す)\n\n次の候補(カード 36 番の中から)\nA. 項目 14: 報告\nB. 項目 7: 575\n\nA を推します。"
+check("候補の記号が英大文字でも、ほかのカードを拾う(「B. 19 番 項目 13」「C. カード 21 番」)", hg.other_card_candidates(abc_bad1, "36", brd) == ["19", "21"])
+check("候補の記号が英大文字の表でも、ほかのカードを拾う(「| B | 19 番 |」)", hg.other_card_candidates(abc_bad2, "36", brd) == ["19"])
+check("候補の記号が英大文字で、自分のカードの項目だけなら、当たらない(質問の数字と、ア・イも拾わない)", hg.other_card_candidates(abc_good, "36", brd) == [])
 tomain = good + "\n\nメインへの連絡が 1 つあります。案を開く手前の hook が、PROJ_ALL-2535(カード 19 番)の案を数えました。\n続きの行にも 21 番の項目 5 と書く。\n"
 check("「メインへ」の段落に出たカードの番号は、次の候補に数えない", hg.other_card_candidates(tomain, "36", brd) == [])
 check("「メインへ」の段落のあとの、空の行をはさんだ候補は拾う", hg.other_card_candidates(tomain + "\n| 2 | 19 番 項目 13 | x |\n", "36", brd) == ["19"])
@@ -510,6 +520,7 @@ x = subprocess.run([sys.executable, str(HOOK), "main", "on"], env=menv, capture_
 rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
 check("main on のあと、発言のたびに、メインの役割と、設定の main_note を渡す",
       x.returncode == 0 and "このセッションはメイン" in out and "いま進めているカードは" not in out and "週次の報告も、メインの仕事。" in out)
+check("メインに渡す文: 報告の書き方(記号を分ける、HTML を開いた回のターミナル)", hg.REPORT_MARKS in out and hg.REPORT_HTML in out)
 check("メインに渡す文: 会議の資料は、メインは作らず、その会議のカードのペインで作る(資料がなければ、ペインを開くかを聞く)",
       "会議の資料は、メインは作らず、その会議のカードのペインで作る。" in out
       and "その会議のカードのペインを開くかを聞く" in out and "作るかを聞く" not in out)
@@ -674,6 +685,8 @@ x = subprocess.run([sys.executable, "-c", "import sys, pane; sys.exit(pane.show(
                    env=dict(os.environ, BOARD_CARD="36", PYTHONPATH=str(SCRIPTS)), capture_output=True, text=True)
 check("pane.py show: 担当のペインでは、ファイルに番号を入れてから開く", x.returncode == 0 and "<title>99_試し カード36 返信案</title>" in hp.read_text(encoding="utf-8")
       and "カード36【運用】バックアップ" in hp.read_text(encoding="utf-8"))
+check("pane.py show: 開いた、その時に、ターミナルの報告の書き方(1 行と、答えてほしい点だけ。繰り返さない)を渡す",
+      pn.SHOW_RULE in x.stdout and "「HTML を見てほしい」の 1 行" in pn.SHOW_RULE and "繰り返さない" in pn.SHOW_RULE)
 # ---- 開き直したページの、更新の行 ----
 up = d / "案.html"
 P1 = ('<!doctype html><html><head><title>99_試し 案</title></head><body><p>前書き</p><h1>案</h1><h2>1. 方針</h2><p>A</p>'
@@ -693,7 +706,7 @@ check("pane.py show: 直した所は、変わった所の手前の見出しで�
       and re.search(r'<h2 id="board-changed-\d+" data-board-changed="1" class="k">3\. 日程</h2>', t2) is not None
       and "1. 方針</a>" not in t2 and "ページの先頭" not in t2 and t2.count("data-board-changed") == 1)
 check("pane.py show: 見つけた直した所を、ペインにも出す(報告に書けるように)",
-      "先頭に更新の行を入れた" in m2 and "直した所: 「2. 構成図」、「3. 日程」" in m2 and "報告に、直した所を書く" in m2)
+      "先頭に更新の行を入れた" in m2 and "直した所: 「2. 構成図」、「3. 日程」" in m2 and "「HTML を見てほしい」の 1 行に、直した所を 1 句で添える" in m2)
 t2b, m2b = pn.restamp(up, t2, "36", LB, now="12/25 14:50")
 check("pane.py show: そのまま開き直すと、前の更新の行のまま(増えない。時刻も変わらない)", t2b == t2 and "前に開いたときと同じ" in m2b)
 t3, m3 = pn.restamp(up, t2.replace("<p>A</p>", "<p>B</p>"), "36", LB, now="12/25 15:00")
@@ -1807,6 +1820,7 @@ _rc, o1 = run("prompt", {"session_id": "J36", "prompt": pn.first_prompt("36", "�
 check("判断だけ(hook): 最初の指示の回に、判断だけのペインの文を、担当の文の前に渡す(最初の指示は、利用者の発言と数えない)",
       "【00-pane: このペインは、判断だけのペイン】" in o1 and o1.index("判断だけのペイン】") < o1.index("番の担当】")
       and "36" in json.loads((ts / "pane-judge.json").read_text(encoding="utf-8")))
+check("判断だけ(hook): 判断だけのペインにも、報告の書き方が届く(担当の役割の文に入っている)", hg.REPORT_MARKS in o1 and hg.REPORT_HTML in o1)
 trj = transcript("(最初の指示)", "項目 1 を済みにしました。根拠: 記録の 2 章。このペインは閉じてよい。", ["Edit"])
 run("stop", {"session_id": "J36", "transcript_path": trj, "last_assistant_message": "このペインは閉じてよい。"}, env=j36)
 mo = main_out()
@@ -1875,6 +1889,10 @@ check("役割の文: 2 回目からは、短い形(このカードだけ、人�
       SHORT_ROLE in o2 and FULL_ROLE not in o2 and "カード 61 番の担当" in o2 and "次の候補も、このカードの項目から" in o2
       and "人に出す・環境を変える・課題管理などに入力する手前で止まり、案を見せる" in o2
       and "pane.py tell 連絡係" in o2 and "card.py move 61" in o2 and len(o2) < len(o1) / 2)
+check("役割の文: 報告の書き方(質問は数字、選ぶものはア・イ、次の候補は英大文字。HTML を開いた回は、1 行と、答えてほしい点だけ)を、全文にも、短い形にも入れる",
+      hg.REPORT_MARKS in o1 and hg.REPORT_HTML in o1 and all(l in o2 for l in hg.REPORT_SHORT.splitlines())   # 出力は JSON(改行は、そのままでは入らない)
+      and all(w in s for s in (hg.REPORT_MARKS, hg.REPORT_SHORT) for w in ("数字", "ア・イ", "英大文字", "同じ記号を 2 度使わない"))
+      and all(w in s for s in (hg.REPORT_HTML, hg.REPORT_SHORT) for w in ("「HTML を見てほしい」の 1 行", "答えてほしい点", "繰り返さない")))
 check("役割の文: 短い形の回は、項目が変わっていなければ、件数だけ", "済んでいない項目: 2 件(前に渡したときから変わっていない)" in o2 and "- 1. 案を作る" not in o2)
 write15("09:00 始めた\n  - [ ] 1. 案を作る", "10:00 案を作った\n  - [ ] 1. 案を作る")   # 61 番の「最後の動き」だけ
 o62, o61 = post15("B62", e62), post15("A61", e61)
@@ -1927,6 +1945,9 @@ check("pane.py guide: 担当のペインに要る章(1・3・4・5 章)だけを
 check("pane.py guide: judge で判断だけのペインの節、request で依頼のペインの節も出す",
       "### 3-7." in pn.guide_text("judge") and "### 3-8." not in pn.guide_text("judge")
       and "### 3-8." in pn.guide_text("request") and "### 3-7." not in pn.guide_text("request"))
+check("pane.py guide: 報告の書き方(4 章)は、ふつう・判断だけ・依頼の、どのペインにも出る",
+      all("報告の記号は、書くものごとに分ける" in pn.guide_text(k) and "HTML を開いた回(開き直した回も)のターミナルの報告" in pn.guide_text(k)
+          for k in (None, "judge", "request")))
 x = subprocess.run([sys.executable, str(PANE), "guide", "request"], env=e15, capture_output=True, text=True)
 check("pane.py guide: 命令で出せる", x.returncode == 0 and x.stdout == pn.guide_text("request"))
 check("pane.py: 最初の指示は、文書の全体でなく、要る章だけを出す命令で読ませる(ふつう・判断だけ・依頼)",

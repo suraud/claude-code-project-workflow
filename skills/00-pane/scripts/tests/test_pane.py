@@ -70,9 +70,43 @@ def board_check_notes(only):
 ''', encoding="utf-8")
 
 STATE = Path(tempfile.mkdtemp(prefix="hookstate-"))
+# タブを閉じる命令の、にせもの(本物の Chrome に触れないため)。呼ばれた引数を calls.jsonl に足し、mode の中身で、ふるまいを替える
+FAKE_TAB = Path(tempfile.mkdtemp(prefix="faketab-")) / "report-tab.py"
+FAKE_TAB.write_text('''#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+d = Path(__file__).parent
+with open(d / "calls.jsonl", "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")
+mode = (d / "mode").read_text(encoding="utf-8").strip() if (d / "mode").exists() else ""
+if mode == "fail":
+    sys.exit(1)
+if mode == "stderr":
+    print("タブを調べられませんでした", file=sys.stderr)
+if mode == "slow":
+    time.sleep(5)
+print("タブを 1 個閉じました")
+''', encoding="utf-8")
+FAKE_TAB.chmod(0o755)
+
+
+def tab_calls():
+    """にせの命令が、呼ばれたときの引数の並び。"""
+    try:
+        return [json.loads(l) for l in (FAKE_TAB.parent / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    except OSError:
+        return []
+
+
+def tab_reset(mode=""):
+    with contextlib.suppress(OSError):
+        (FAKE_TAB.parent / "calls.jsonl").unlink()
+    (FAKE_TAB.parent / "mode").write_text(mode, encoding="utf-8")
+
+
 for k in ("BOARD_CARD", "CLAUDE_PROJECT_DIR", "CARD_LOCK"):
     os.environ.pop(k, None)  # カードの担当のペインで流しても、同じ結果にする
-os.environ.update({"BOARD_ROOT": str(PROJ), "HOOK_GATE_STATE": str(STATE),
+os.environ.update({"BOARD_ROOT": str(PROJ), "HOOK_GATE_STATE": str(STATE), "HOOK_GATE_REPORT_TAB": str(FAKE_TAB),
                    "HOOK_GATE_PANES": "",  # 開いているペインは、ないことにする(本物の tmux の状態で、結果が変わらないように)
                    "BACKLOG_BASE_URL": "http://localhost.invalid", "BACKLOG_API_KEY": "x"})  # 呼ぶところは、にせものに替える
 
@@ -694,6 +728,71 @@ check("pane.py show: 担当のペインでないセッションでは、ファ�
       x3.returncode == 0 and x3.stdout == "" and hp2.read_text(encoding="utf-8").count("data-board-update") == 1)
 ap = subprocess.run([sys.executable, str(SCRIPTS / "pane.py"), "show", "--help"], capture_output=True, text=True)
 check("pane.py show: --changed で、更新の行に添える 1 句を渡せる", "--changed" in ap.stdout)
+
+# ---- 担当のペインが開いたタブの控えと、ペインを閉じるときに閉じる処理 ----
+R = lambda x: os.path.realpath(str(x))
+tabf = lambda no: common_mod.TABS / ("%s.json" % no)
+check("pane.py show: 担当のペインが開いた HTML を、カードごとに控える(同じファイルは 1 つ。担当でないセッションの分は、控えない)",
+      common_mod.tabs_of("36") == [R(hp), R(hp2)] and common_mod.tab_cards() == {"36"})
+hp3 = d / "開けない.html"
+hp3.write_text(page, encoding="utf-8")
+subprocess.run([sys.executable, "-c", "import sys, pane; sys.exit(pane.show(sys.argv[1], ['false']))", str(hp3)],
+               env=dict(os.environ, BOARD_CARD="36", PYTHONPATH=str(SCRIPTS)), capture_output=True, text=True)
+check("pane.py show: 開けなかったファイルは、控えない", common_mod.tabs_of("36") == [R(hp), R(hp2)])
+common_mod.tab_add("54", hp2)
+tab_reset()
+got = common_mod.tabs_close("36", {"36", "54"})
+check("タブを閉じる: カードの控えにあるファイルを、閉じる命令に渡し、控えを消す",
+      tab_calls() == [["close", R(hp)]] and not tabf("36").exists() and any("タブを閉じた" in l and "見せる.html" in l for l in got))
+check("タブを閉じる: まだ開いている、ほかのカードのペインも開いているファイルは、閉じずに残す(そのカードの控えは、残る)",
+      any("残した" in l and "開き直す.html" in l for l in got) and common_mod.tabs_of("54") == [R(hp2)])
+tab_reset()
+got = common_mod.tabs_close("54", {"36"})
+check("タブを閉じる: 閉じたカード(ペインがない)の控えにあっても、残す理由にしない", tab_calls() == [["close", R(hp2)]] and not tabf("54").exists())
+tab_reset()
+check("タブを閉じる: 控えがなければ、何もしない", common_mod.tabs_close("99", set()) == [] and tab_calls() == [])
+common_mod.tab_add("60", hp)
+got = common_mod.tabs_close("60", set(), keep=True)
+check("タブを閉じる: 残すとき(--keep-tabs)は、閉じる命令を呼ばずに、控えだけを消す",
+      tab_calls() == [] and not tabf("60").exists() and any("閉じずに残した" in l for l in got))
+common_mod.tab_add("61", hp)
+tab_reset("fail")
+got = common_mod.tabs_close("61", set(), last=False)
+check("タブを閉じる: 閉じる命令が失敗しても、例外を出さない。1 回やり直し、控えを残す(次の機会に、もう一度閉じる)",
+      len(tab_calls()) == 2 and tabf("61").exists() and any("閉じられなかった" in l and "もう一度閉じる" in l for l in got))
+tab_reset("stderr")
+got = common_mod.tabs_close("61", set(), retry=False)
+check("タブを閉じる: 命令が「タブを調べられなかった」と出したときも、閉じられなかったと伝える。最後の機会なら、控えを消す",
+      len(tab_calls()) == 1 and not tabf("61").exists() and any("閉じられなかった" in l and "手で閉じる" in l for l in got))
+common_mod.tab_add("61", hp)
+tab_reset("slow")
+_t0 = time.time()
+got = common_mod.tabs_close("61", set(), wait=1)
+check("タブを閉じる: 命令が終わらないときは、待つのをやめる(やり直さない)",
+      time.time() - _t0 < 4 and len(tab_calls()) == 1 and any("終わらなかった" in l for l in got))
+common_mod.tab_add("61", hp)
+tab_reset()
+os.environ["HOOK_GATE_REPORT_TAB"] = str(FAKE_TAB.parent / "ない.py")
+got = common_mod.tabs_close("61", set())
+os.environ["HOOK_GATE_REPORT_TAB"] = str(FAKE_TAB)
+check("タブを閉じる: 閉じる命令がない環境では、閉じずに、ファイルの名前を出す", tab_calls() == [] and any("閉じていない" in l and "見せる.html" in l for l in got))
+check("タブを閉じる: カードの番号でない文字は、ファイルの名前にしない", common_mod.tab_add("../x", hp) is None and common_mod.tab_cards() == set())
+common_mod.tab_add("92", hp)
+subprocess.run([sys.executable, str(HOOK), "main", "on"], env=menv, capture_output=True, text=True)
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=dict(menv, HOOK_GATE_PANES="92"))
+check("メインの発言のとき: ペインが開いているカードのタブは、閉じない",
+      "このセッションはメイン" in out and tab_calls() == [] and tabf("92").exists() and "タブを片づけた" not in out)
+rc, out = run("prompt", {"session_id": "S-not-main", "prompt": "こんにちは"}, env=dict(os.environ, HOOK_GATE_PANES=""))
+check("メインでないセッションの発言では、ペインのないカードのタブを閉じない", tab_calls() == [] and tabf("92").exists())
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
+check("メインの発言のとき: ペインがもうないカード(直接閉じられた)のタブを閉じて、閉じたことを渡す",
+      tab_calls() == [["close", R(hp)]] and not tabf("92").exists() and "タブを片づけた" in out and "カード 92 番のペインが開いたタブを閉じた" in out)
+tab_reset()
+rc, out = run("prompt", {"session_id": "M1", "prompt": "こんにちは"}, env=menv)
+check("メインの発言のとき: 控えがなければ、タブのことは渡さない", "このセッションはメイン" in out and tab_calls() == [] and "タブを片づけた" not in out)
+subprocess.run([sys.executable, str(HOOK), "main", "off"], env=menv, capture_output=True, text=True)
+ap = subprocess.run([sys.executable, str(SCRIPTS / "pane.py"), "close", "--help"], capture_output=True, text=True)
+check("pane.py close: --keep-tabs で、タブを残せる", "--keep-tabs" in ap.stdout)
 
 # ---- メインのペインの地の色(tmux の呼び出しを、にせものに替えて確かめる) ----
 def fake_main(state, mark, cur):
@@ -2202,6 +2301,32 @@ else:
             time.sleep(0.1)
         check("設定の pane_env の環境変数が、担当のペインの起動に付く(カードの番号も、いままでどおり付く)",
               _got.exists() and _got.read_text(encoding="utf-8") == "設定から/a b/1")
+        main, env = fresh({"liaison": False})
+        env["HOOK_GATE_REPORT_TAB"] = str(FAKE_TAB)
+        tabs = Path(env["HOOK_GATE_STATE"]) / "pane-shown" / "tabs"
+        tabs.mkdir(parents=True)
+        (tabs / "1.json").write_text(json.dumps(["/x/a.html", "/x/both.html"]), encoding="utf-8")
+        (tabs / "2.json").write_text(json.dumps(["/x/both.html"]), encoding="utf-8")
+        (tabs / "3.json").write_text(json.dumps(["/x/c.html"]), encoding="utf-8")
+        for n_ in ("1", "2", "3"):
+            pane_py(env, "open", n_, "--command", "sleep", "900")
+        p3 = [l.split()[1] for l in tm("list-panes", "-a", "-F", "#{@board_card} #{pane_id}").splitlines() if l.startswith("3 ")][0]
+        tm("set-option", "-p", "-t", p3, "@claude_state", "working")
+        tab_reset()
+        rc, out = pane_py(env, "close", "3")
+        check("close: 閉じるのを断ったとき(作業中)は、タブに触らない", rc == 1 and tab_calls() == [] and (tabs / "3.json").exists())
+        rc, out = pane_py(env, "close", "1", "--force")
+        check("close: ペインを閉じると、そのペインが開いたタブを閉じる。まだ開いているカードのペインも開いているタブは、残す",
+              rc == 0 and tab_calls() == [["close", "/x/a.html"]] and "タブを閉じた" in out and "残した: both.html" in out and not (tabs / "1.json").exists())
+        tab_reset()
+        rc, out = pane_py(env, "close", "2", "--force", "--keep-tabs")
+        check("close --keep-tabs: タブを閉じずに、控えだけを消す", rc == 0 and tab_calls() == [] and "閉じずに残した" in out and not (tabs / "2.json").exists())
+        tab_reset("fail")
+        rc, out = pane_py(env, "close", "3", "--force")
+        check("close: タブを閉じられなくても、ペインは閉じ、終了コードは 0。控えを残す(次のメインの発言で、hook が閉じる)",
+              rc == 0 and "閉じられなかった" in out and (tabs / "3.json").exists()
+              and "3 " not in tm("list-panes", "-a", "-F", "#{@board_card} #{pane_id}"))
+        tab_reset()
         main, env = fresh({"liaison_style": {"border": "#00ff00"}})
         pane_py(env, "liaison", "open", "--command", "sleep", "900")
         check("設定で枠の線の色を替えると、題名の色の印も、同じ色になる",

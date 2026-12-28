@@ -11,6 +11,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -97,6 +98,123 @@ def judge_put(no, **kw):
 def judge_on(cfg=None):
     """このプロジェクトが、「判断だけのペインは、メインが聞かずに開き、報告を受けたら閉じる」形を選んでいるか(設定の judge)。"""
     return (config() if cfg is None else cfg).get("judge") is True
+
+
+# ---- 担当のペインが開いた HTML のタブ(pane.py show が控え、ペインを閉じるときに、閉じる) ----
+# 置き場は、開いたページの控え(pane-shown/)の下。プロジェクトの .gitignore に、もう入っているフォルダなので、足す行が要らない
+TABS = STATE_DIR / "pane-shown" / "tabs"   # カードごとの、開いたファイルのパスの控え(<番号>.json。中身は、パスの並び)
+TAB_WAIT = 10                    # タブを閉じる命令を待つ秒数(hook から呼ぶときは、hook の時間切れより短くする)
+
+
+def tab_closer():
+    """タブを閉じる命令。共通の report-tab.py があれば、それ(スクラッチパッドのファイルは、この命令が消す)。なければ None。
+
+    試しのときは、環境変数 HOOK_GATE_REPORT_TAB で、代わりのスクリプトに替える(本物の Chrome に触れないため)。
+    """
+    path = Path(os.environ.get("HOOK_GATE_REPORT_TAB") or Path.home() / ".claude/hooks/report-tab.py")
+    return [str(path), "close"] if path.exists() else None
+
+
+def _tab_file(no):
+    no = str(no)
+    return TABS / (no + ".json") if re.fullmatch(r"[0-9A-Za-z_-]{1,32}", no) else None
+
+
+def tabs_of(no):
+    """カード no 番のペインが、pane.py show で開いたファイルのパス(開いた順)。"""
+    f = _tab_file(no)
+    try:
+        d = json.loads(f.read_text(encoding="utf-8")) if f else []
+    except (OSError, ValueError):
+        return []
+    return [x for x in d if isinstance(x, str)] if isinstance(d, list) else []
+
+
+def tab_add(no, path):
+    """カード no 番のペインが開いたファイルを、控えに足す(同じパスは、1 つ)。書けなければ、何もしない。"""
+    f = _tab_file(no)
+    if not f:
+        return
+    paths, real = tabs_of(no), os.path.realpath(str(path))
+    if real in paths:
+        return
+    try:
+        TABS.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + ".%d.tmp" % os.getpid())
+        tmp.write_text(json.dumps(paths + [real], ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:
+        pass
+
+
+def tab_cards():
+    """控えのあるカードの番号。"""
+    try:
+        return {f.stem for f in TABS.glob("*.json")}
+    except OSError:
+        return set()
+
+
+def tabs_close(no, open_nos, keep=False, wait=TAB_WAIT, retry=True, last=True):
+    """カード no 番のペインが開いたタブを閉じて、控えを消す。したことの文の並び(何もなければ、空)。
+
+    open_nos は、まだペインが開いているカードの番号。そのカードの控えにもあるファイルは、閉じない(そのペインが見せている)。
+    keep なら、閉じずに、控えだけを消す(利用者が、まだ読んでいるとき)。Chrome が起動していないときは、閉じる命令が、
+    Chrome を起動せずに終わる。閉じる命令がない・失敗した・時間が切れたときも、例外を出さない(ペインを閉じる処理を止めない)。
+    retry なら、タブを調べられなかったとき(命令が、エラーの文を出したとき)に、1 回だけやり直す。
+    last が偽なら、閉じられなかったときに、控えを残す(次の機会に、もう一度閉じる)。
+    """
+    f, paths = _tab_file(no), tabs_of(no)
+
+    def drop():
+        try:
+            if f:
+                f.unlink()
+        except OSError:
+            pass
+
+    if not paths:
+        drop()
+        return []
+    others = set()
+    for o in open_nos or ():
+        if str(o) != str(no):
+            others.update(tabs_of(o))
+    stay, shut = [p for p in paths if p in others], [p for p in paths if p not in others]
+    names = lambda ps: "、".join(os.path.basename(p) for p in ps)
+    out = []
+    if stay:
+        out.append("カード %s 番のペインが開いたタブのうち、ほかのカードのペインも開いているものは、残した: %s" % (no, names(stay)))
+    if not shut:
+        drop()
+        return out
+    if keep:
+        drop()
+        return out + ["カード %s 番のペインが開いたタブは、閉じずに残した(控えは消した。閉じるのは、手で): %s" % (no, names(shut))]
+    cmd = tab_closer()
+    if not cmd:
+        drop()
+        return out + ["カード %s 番のペインが開いたタブは、閉じていない(閉じる命令 ~/.claude/hooks/report-tab.py がない。手で閉じる): %s" % (no, names(shut))]
+    why = ""
+    for _ in range(2 if retry else 1):
+        try:
+            r = subprocess.run(cmd + shut, capture_output=True, text=True, timeout=wait)
+            why = "" if r.returncode == 0 and not r.stderr.strip() else (r.stderr.strip() or "終了コード %d" % r.returncode)[:200]
+        except subprocess.TimeoutExpired:
+            why = "%d 秒待っても、終わらなかった" % wait
+            break   # 時間切れは、やり直さない(待ちが 2 倍になる)
+        except OSError as e:
+            why = "%s: %s" % (type(e).__name__, e)
+            break
+        if not why:
+            break
+    if why:
+        if last:
+            drop()
+        return out + ["カード %s 番のペインが開いたタブを、閉じられなかった(%s。%s): %s" % (
+            no, why, "手で閉じる" if last else "次にメインに発言があったときに、もう一度閉じる", names(shut))]
+    drop()
+    return out + ["カード %s 番のペインが開いたタブを閉じた(プロジェクトのファイルは、消していない。スクラッチパッドのファイルは、閉じる命令が消す): %s" % (no, names(shut))]
 
 
 def backlog_on():

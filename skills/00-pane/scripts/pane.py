@@ -47,12 +47,16 @@
         複数のペインが一度に HTML を開くと、どのカードの資料かが分からなくなるため。
         題名は「<プロジェクトのフォルダ名> カード54 <元の題>」、本文の先頭は、ペインの題名と同じ帯。
         何度実行しても同じ結果になる。担当でないセッション(メインなど)では、番号を入れずに開く
-  pane.py close <番号> [--force]
+        担当のペインが開いたファイルは、カードごとに控える(.claude/pane-shown/tabs/<番号>.json)。ペインを閉じるときに、タブを閉じるため
+  pane.py close <番号> [--force] [--keep-tabs]
       - カード <番号> のペインを閉じる(このスクリプトで開いたペインだけ)。利用者に言われたときに使う。
         閉じる前に、そのペインの、読んでいないやり取りを出す(見回り)。
         決まった並びの区画にあるペインは、区画を残して、中身をダミーに戻す(ほかのペインの場所と大きさは、変わらない)。
         下の段が 4 等分・5 等分のときは、区画ごと閉じて、残りを等分に直す
         作業中のペインと、最後に止まったときにカードを更新していないペインは、閉じない(--force で閉じる)
+        ペインを閉じられたら、そのペインが pane.py show で開いた HTML のタブも閉じる(~/.claude/hooks/report-tab.py close。
+        プロジェクトのファイルは、消さない)。まだ開いている、ほかのカードのペインも開いているタブは、残す。
+        利用者がまだ読んでいるときは、--keep-tabs で残す。タブを閉じられなくても、ペインを閉じる処理は、止めない
   pane.py tell <宛先> '<知らせ>' [--fyi] [--ask]
       - 知らせを、宛先の箱(ファイル)に入れる。利用者は運ばない。宛先は、連絡係、メイン、カードの番号、all(開いているペインの全部)
       - 担当のペインは、連絡係にだけ送れる(ほかのカードや仕組みへの気づき)。報告には書かない
@@ -306,6 +310,7 @@ def show(path, cmd=None, said=None):
     """HTML を開く。担当のペインなら、先に、題名と本文の先頭にカードの番号を入れる。
 
     同じファイルを開き直したときに、前と中身が違えば、番号の下に、更新の行(時刻、直した所の見出し、said の 1 句)を入れる。
+    担当のペインが開いたファイルは、カードごとに控える(common.tab_add)。ペインを閉じるときに、そのタブを閉じるため。
     """
     p = Path(path).expanduser()
     if not p.is_file():
@@ -317,7 +322,10 @@ def show(path, cmd=None, said=None):
         text, msg = restamp(p, p.read_text(encoding="utf-8"), no, label, said)
         p.write_text(text, encoding="utf-8")
         print(msg)
-    return subprocess.run((cmd or opener()) + [str(p)]).returncode
+    rc = subprocess.run((cmd or opener()) + [str(p)]).returncode
+    if rc == 0 and no and p.suffix.lower() in (".html", ".htm"):
+        common.tab_add(no, p)   # ペインを閉じるときに、このタブも閉じる(close_pane)
+    return rc
 
 
 def tmux(*args):
@@ -957,7 +965,12 @@ def close_block(no, pane):
     return None
 
 
-def close_pane(no, force=False):
+def close_pane(no, force=False, keep_tabs=False):
+    """ペインを閉じ、カードを戻し、控えを消す。そのペインが pane.py show で開いたタブも閉じる(keep_tabs なら、残す)。
+
+    タブを閉じるのは、ペインを閉じられたあと。断ったとき・閉じられなかったときは、タブに触らない。
+    タブを閉じられなくても、終了コードは変えない(控えを残し、次にメインに発言があったときに、hook がもう一度閉じる)。
+    """
     have = [p for p in panes() if p[0] == no]
     if not have:
         print("カード %s 番のペインは、開いていない" % no)
@@ -987,6 +1000,11 @@ def close_pane(no, force=False):
         seen = _seen()
         if seen.pop(no, None) is not None:
             SEEN.write_text(json.dumps(seen, ensure_ascii=False), encoding="utf-8")
+        try:
+            for line in common.tabs_close(no, {p[0] for p in panes()} - {no}, keep=keep_tabs, last=False):
+                print(line)
+        except Exception as e:   # タブのことで、ペインを閉じる処理を失敗にしない
+            print("カード %s 番のペインが開いたタブを、閉じられなかった(%s: %s)" % (no, type(e).__name__, e))
     return 0
 
 
@@ -1020,6 +1038,7 @@ def main():
     cl = sub.add_parser("close")
     cl.add_argument("no")
     cl.add_argument("--force", action="store_true", help="作業中でも、カードを更新していなくても閉じる")
+    cl.add_argument("--keep-tabs", action="store_true", help="そのペインが開いた HTML のタブを、閉じずに残す(利用者が、まだ読んでいるとき)")
     tl = sub.add_parser("tell", help="知らせを、宛先の箱に入れる")
     tl.add_argument("to", help="連絡係、メイン、カードの番号、all")
     tl.add_argument("text")
@@ -1064,7 +1083,7 @@ def main():
     if common.is_liaison():
         print("ペインを閉じるのは、メインのセッション(このペインは、連絡係)")
         return 2
-    return close_pane(a.no.lstrip("#"), a.force)
+    return close_pane(a.no.lstrip("#"), a.force, a.keep_tabs)
 
 
 if __name__ == "__main__":

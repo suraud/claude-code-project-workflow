@@ -482,6 +482,28 @@ def sync_doing(nos=_READ_NOW):
         return card.sync(Path(BOARD), nos)
 
 
+TAB_BUDGET = 6   # ペインのないカードのタブを閉じるのに使う秒数の上限(hook の時間切れ 10 秒より短くする)
+
+
+def orphan_tabs(nos):
+    """ペインがもうないカードの、pane.py show で開いたタブを閉じる(メインの発言のたび)。したことの文の一覧。
+
+    ペインを閉じるときは pane.py close が閉じる。ここで拾うのは、利用者が tmux でペインを直接閉じた分と、
+    close が閉じられなかった分(控えが残っている)。tmux の一覧を読めなかったとき(nos が None)は、何もしない
+    (ペインが開いているカードのタブを、閉じてしまうため)。時間がかかるときは、残りを次の発言に回す。
+    """
+    import time
+    if nos is None:
+        return []
+    out, start = [], time.time()
+    for no in sorted(common.tab_cards() - set(nos)):
+        left = TAB_BUDGET - (time.time() - start)
+        if left < 1:
+            break
+        out += common.tabs_close(no, nos, wait=min(4, int(left)), retry=False)
+    return out
+
+
 def board_findings(session=None):
     """タスクボードの直すところ(見る点 2〜4)。別のセッションが書き換えているカードは除く。
 
@@ -1456,6 +1478,15 @@ def prompt(data):
             log("UserPromptSubmit", "doing", " / ".join(moved), sid)
             pre += ("【00-pane: タスクボードの「対応中」の節を、開いているペインに合わせた】スクリプトが書き換えた(手で戻さない)。\n- "
                     + "\n- ".join(moved) + "\n")
+        try:
+            shut = orphan_tabs(nos)
+        except Exception as e:
+            shut = []
+            common.ERRORS.append(("ペインのないカードのタブを閉じられなかった", "%s: %s" % (type(e).__name__, e)))
+        if shut:
+            log("UserPromptSubmit", "tabs", " / ".join(shut), sid)
+            pre += ("【00-pane: ペインがもうないカードの、ペインが開いた HTML のタブを片づけた】スクリプトがやった(利用者に聞かれたら、この行で答える)。\n- "
+                    + "\n- ".join(shut) + "\n")
         pre += open_panes_line(nos)
         if os.environ.get("HOOK_GATE_PANES") is None:   # 試しのときは、tmux に触れない
             try:

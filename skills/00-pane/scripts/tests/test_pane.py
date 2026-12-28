@@ -1948,13 +1948,41 @@ print("== 決まった並び(layout.py、dummy.py)")
 import layout as lay  # noqa: E402
 import dummy as dm  # noqa: E402
 
-check("並び(関数): 251 桁 × 59 行なら、区画の幅は 83・83・83、連絡係も 83、下の段は 35 行",
-      lay.sizes(251, 59) == {"cell": 83, "last": 83, "bottom": 35, "liaison": 83})
-check("並び(関数): 割り切れない幅は、右端の区画に寄せる", lay.sizes(202, 50) == {"cell": 66, "last": 68, "bottom": 30, "liaison": 68})
-check("並び(関数): 下の段が 4 つのときは、4 等分。連絡係の幅は、変わらない",
-      lay.sizes(251, 59, 4) == {"cell": 62, "last": 62, "bottom": 35, "liaison": 83}
-      and lay.sizes(251, 59, 5) == {"cell": 49, "last": 51, "bottom": 35, "liaison": 83})
+check("並び(関数): 251 桁 × 59 行なら、区画の幅は 83・83・83、連絡係は 51(幅の 5 分の 1)、下の段は 41 行(高さの 7 割)",
+      lay.sizes(251, 59) == {"cell": 83, "last": 83, "bottom": 41, "liaison": 51})
+check("並び(関数): 269 桁 × 54 行なら、下の段は 37 行(上の段は 16 行)、連絡係は 53 桁",
+      lay.sizes(269, 54) == {"cell": 89, "last": 89, "bottom": 37, "liaison": 53})
+check("並び(関数): 割り切れない幅は、右端の区画に寄せる", lay.sizes(202, 50) == {"cell": 66, "last": 68, "bottom": 35, "liaison": 42})
+check("並び(関数): 下の段が 4 つのときは、4 等分。連絡係の幅は、変わらない(5 つのときの右端の区画と、同じ幅)",
+      lay.sizes(251, 59, 4) == {"cell": 62, "last": 62, "bottom": 41, "liaison": 51}
+      and lay.sizes(251, 59, 5) == {"cell": 49, "last": 51, "bottom": 41, "liaison": 51})
+check("並び(関数): 狭いウィンドウでも、連絡係の幅は、20 桁より狭くしない",
+      lay.sizes(62, 30) == {"cell": 20, "last": 20, "bottom": 21, "liaison": 20})
 check("並び(関数): 小さいウィンドウでは、並びを作らない", lay.sizes(50, 59) is None and lay.sizes(251, 10) is None)
+check("担当と空きの地の色(関数): 設定になければ、色を付けない。色の形でない値は、使わない",
+      lay.bg_style("card_style", {}) is None and lay.bg_style("dummy_style", {"dummy_style": True}) is None
+      and lay.bg_style("card_style", {"card_style": {"bg": "x; rm"}}) is None
+      and lay.bg_style("card_style", {"card_style": {"bg": "#0c1219", "fg": "#ffffff"}}) == {"bg": "#0c1219"})
+_calls = []
+_real = lay.tmux
+try:
+    lay.tmux = lambda *a: (_calls.append(a), (0, ""))[1]
+    _r = (lay.paint_bg("%9", {"bg": "#0c1219"}, ""), lay.paint_bg("%9", {"bg": "#0c1219"}, "bg=#0c1219"), lay.paint_bg("%9", None, ""))
+    check("担当と空きの地の色(関数): 地の色と控えを付ける。控えが同じなら、何もしない。色がなく、控えもなければ、何もしない",
+          _r == (True, False, False) and [c[-2:] for c in _calls] == [(o, "bg=#0c1219") for o in ("window-style", "window-active-style", "@board_bg")])
+    del _calls[:]
+    check("担当と空きの地の色(関数): 設定から色が消えたら、前に付けた色と控えを外す",
+          lay.paint_bg("%9", None, "bg=#0c1219") and [c[-1] for c in _calls if c[:3] == ("set-option", "-p", "-u")] == ["window-style", "window-active-style", "@board_bg"])
+    del _calls[:]
+    _v = {"liaison": {"id": "%2", "slot": "liaison", "dummy": True, "dead": False, "idle": False, "card": "", "bg": ""},
+          "row": [{"id": "%3", "slot": "row", "dummy": False, "dead": False, "idle": True, "card": "1", "bg": ""},
+                  {"id": "%4", "slot": "row", "dummy": False, "dead": False, "idle": False, "card": "2", "bg": "bg=#0c1219"},
+                  {"id": "%5", "slot": "row", "dummy": True, "dead": False, "idle": False, "card": "", "bg": ""}]}
+    lay.repaint(_v, {"card_style": {"bg": "#0c1219"}, "dummy_style": {"bg": "#050608"}})
+    check("担当と空きの地の色(関数): 控えが設定と違う区画だけを塗る。待機中の担当のペインは、触らない",
+          sorted({c[3] for c in _calls}) == ["%2", "%5"] and all(c[-1] == "bg=#050608" for c in _calls) and _v["row"][2]["bg"] == "bg=#050608")
+finally:
+    lay.tmux = _real
 check("連絡係の色(関数): 設定がなければ、決まった色", lay.style({}) == {"bg": "#020a02", "fg": "#39ff14", "border": "#39ff14"})
 check("連絡係の色(関数): 設定で替えられる。色でない値は、使わない",
       lay.style({"liaison_style": {"fg": "#00ff00", "bg": "red,bold; x"}}) == {"bg": "#020a02", "fg": "#00ff00", "border": "#39ff14"})
@@ -2059,7 +2087,7 @@ else:
         sz = lay.sizes(w, h, len(row))   # 下の段は、いまの区画の数で等分
         return bool(int(li["w"]) == sz["liaison"] and int(li["y"]) == top
                     and [int(p["w"]) for p in row] == [sz["cell"]] * (len(row) - 1) + [sz["last"]]
-                    and all(int(p["h"]) == sz["bottom"] for p in row) and (len(row) != 3 or int(row[2]["x"]) == int(li["x"])))
+                    and all(int(p["h"]) == sz["bottom"] for p in row) and (len(row) != 5 or int(row[4]["x"]) == int(li["x"])))
 
     try:
         # ---- 並びを作る、開く、閉じる ----
@@ -2288,6 +2316,66 @@ else:
         pane_py(env, "open", "1", "--command", "sleep", "900")
         check("設定の main_style で、メインのペインの地の色を替えられる",
               "window-style bg=#101010" in tm("show-options", "-p", "-t", main).replace('"', ""))
+        # ---- 担当のペインと、空きの区画の、地の色 ----
+        def popts(pane):
+            return tm("show-options", "-p", "-t", pane).replace('"', "")
+
+        main, env = fresh({"liaison": False})
+        pane_py(env, "open", "1", "--command", "sleep", "900")
+        li, row, _rest, _sz, _z = shape(main)
+        check("設定に card_style、dummy_style がなければ、担当のペインにも、空きの区画にも、色を付けない",
+              row[0]["card"] == "1" and all("window-style" not in popts(p["id"]) and "@board_bg" not in popts(p["id"]) for p in [li] + row))
+        cfg_bg = {"liaison": False, "card_style": {"bg": "#0c1219"}, "dummy_style": {"bg": "#050608"}}
+        main, env = fresh(cfg_bg)
+        pane_py(env, "layout")
+        li, row, _rest, _sz, _z = shape(main)
+        check("設定の dummy_style で、空きの区画(連絡係の空きも)に、地の色が付く",
+              all("window-style bg=#050608" in popts(p["id"]) and "window-active-style bg=#050608" in popts(p["id"]) for p in [li] + row))
+        pane_py(env, "open", "1", "--command", "sleep", "900")
+        c1 = shape(main)[1][0]["id"]
+        check("設定の card_style で、下の段に開いた担当のペインに、地の色が付く(空きの色は、残らない)",
+              "window-style bg=#0c1219" in popts(c1) and "window-active-style bg=#0c1219" in popts(c1) and "#050608" not in popts(c1)
+              and "window-style bg=#050608" in popts(shape(main)[1][1]["id"]))
+        check("担当のペインに付けるのは、地の色だけ(枠の線と、題名の色の印は、付けない)",
+              "pane-border-style" not in popts(c1) and "@pane_title_style" not in popts(c1))
+        # 待機中は、30-tmux の skill が、前の色を控えて、待機中の色を足し、終わったら戻す。同じ動きを、ここでまねる
+        tm("set-option", "-p", "-t", c1, "@claude_state", "idle")
+        tm("set-option", "-p", "-t", c1, "window-style", "bg=#0c1219,bg=#15181c")
+        keep(env)
+        check("待機中の担当のペインの地の色は、触らない", "window-style bg=#0c1219,bg=#15181c" in popts(c1))
+        tm("set-option", "-p", "-t", c1, "window-style", "bg=#0c1219")
+        tm("set-option", "-p", "-t", c1, "@claude_state", "done")
+        keep(env)
+        check("待機中から戻ったあとも、担当のペインの地の色が残る", "window-style bg=#0c1219\n" in popts(c1) + "\n")
+        pane_py(env, "liaison", "open", "--command", "sleep", "900")
+        li = shape(main)[0]
+        check("連絡係を開くと、空きの色が外れて、連絡係の色になる",
+              li["role"] == "liaison" and "window-style bg=#020a02,fg=#39ff14" in popts(li["id"]) and "@board_bg" not in popts(li["id"]))
+        pane_py(env, "liaison", "close")
+        check("連絡係を閉じると、連絡係の区画が、空きの色に替わる", "window-style bg=#050608" in popts(shape(main)[0]["id"]))
+        pane_py(env, "close", "1", "--force")
+        check("担当のペインを閉じると、区画が、空きの色に替わる",
+              shape(main)[1][0]["dummy"] == "1" and "window-style bg=#050608" in popts(c1) and "#0c1219" not in popts(c1))
+        pane_py(env, "open", "2", "--command", "sleep", "900")
+        (Path(env["BOARD_ROOT"]) / ".claude/00-pane.json").write_text(json.dumps({"liaison": False, "dummy_style": {"bg": "#111111"}}), encoding="utf-8")
+        keep(env)
+        row = shape(main)[1]
+        check("設定をあとから直すと、次に並びを確かめるときに、色が替わる(消した色は、外れる)",
+              row[0]["card"] == "2" and "window-style" not in popts(row[0]["id"]) and "@board_bg" not in popts(row[0]["id"])
+              and all("window-style bg=#111111" in popts(p["id"]) for p in row[1:]))
+        main, env = fresh(cfg_bg)
+        root = env["BOARD_ROOT"]
+        old1 = tm("new-window", "-d", "-P", "-F", "#{pane_id}", "sleep 900")
+        tm("set-option", "-p", "-t", old1, "@board_card", "1")
+        tm("set-option", "-p", "-t", old1, "@board_root", root)
+        pane_py(env, "layout")
+        row = shape(main)[1]
+        check("layout: 別のタブから区画に入れた担当のペインにも、地の色が付く",
+              row[0]["id"] == old1 and "window-style bg=#0c1219" in popts(old1))
+        main, env = fresh(dict(cfg_bg, layout=False))
+        pane_py(env, "open", "1", "--command", "sleep", "900")
+        c1 = [l.split()[0] for l in tm("list-panes", "-a", "-F", "#{pane_id} #{@board_card}").splitlines() if l.endswith(" 1")][0]
+        check("並びを使わないときの担当のペインには、地の色を付けない", "window-style" not in popts(c1))
         main, env = fresh({"liaison": False})
         out = pane_py(env, "open", "1", "--request", "docs/90_依頼/2026-01-05_x.md", "--command", "sleep", "900")
         check("依頼のペインとして開くと、ペインに、依頼のファイルの印が付く",

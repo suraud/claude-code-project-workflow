@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """メインのウィンドウの、決まった並び(5 つの区画)。pane.py と pane_hook.py が使う。
 
-  ┌──────────────────────┬──────────┐
-  │ メイン(幅の 3 分の 2)   │ 連絡係     │  上の段: 高さの 4 割
-  ├──────────┬───────────┼──────────┤
-  │ 担当 1    │ 担当 2     │ 担当 3    │  下の段: 高さの 6 割。幅は等分
-  └──────────┴───────────┴──────────┘
+  ┌───────────────────────────┬──────┐
+  │ メイン(幅の 5 分の 4)        │ 連絡係 │  上の段: 高さの 3 割
+  ├───────────┬───────────┬───┴──────┤
+  │ 担当 1     │ 担当 2     │ 担当 3    │  下の段: 高さの 7 割。幅は等分
+  └───────────┴───────────┴──────────┘
+
+- 連絡係の幅は、幅の 5 分の 1(下の段を 5 つに分けたときの、右端の区画と同じ幅。下の段が 5 つのときに、
+  縦の線がそろう。3 つ・4 つのときは、そろわない)
 
 - 区画は、いつも 5 つ。連絡係や担当のペインがない区画には、ダミーのペイン(dummy.py)を置く。
   ペインを開くときは、ダミーの区画の中身を入れ替える(tmux の respawn-pane)。閉じるときは、ダミーに戻す。
@@ -22,6 +25,8 @@
 - 大きさを直すのは、区画の数が変わったときと、pane.py layout のときだけ。どの数で直したかを、ウィンドウの
   オプション @board_fixed に控える(利用者が手で変えた大きさを、発言のたびに戻さないため)
 - 並びを作る・確かめるたびに、メインのペインに地の色を付ける(paint_main。設定の main_style で替える・切る)
+- 設定に card_style、dummy_style があれば、下の段の担当のペインと、空きの区画(ダミー)に、地の色を付ける
+  (repaint。並びを作る・確かめるたびに、設定と違う区画だけを直す。設定になければ、色を付けない)
 - メインのウィンドウに、この並びにないペインがあるときと、ウィンドウが小さいときは、並びを作らない
   (pane.py は、いままでの開き方で開く)。設定(.claude/00-pane.json)の layout を false にすると、並びを使わない
 """
@@ -37,7 +42,7 @@ import common  # noqa: E402
 
 ROW = 3            # 下の段の区画の数(ふだん)。空きには、ダミーを置く
 ROW_MAX = 5        # 下の段の区画の数の上限。担当のペインがこれより多いときは、新しいタブに開く
-BOTTOM = 60        # 下の段の高さ(ウィンドウの高さに対する割合)
+BOTTOM = 70        # 下の段の高さ(ウィンドウの高さに対する割合)
 MIN_CELL = 20      # 区画の幅がこれより狭くなるウィンドウでは、並びを作らない
 MIN_LINES = 5      # 段の高さがこれより低くなるウィンドウでは、並びを作らない
 SLOT_L, SLOT_R = "liaison", "row"
@@ -53,10 +58,14 @@ HIDE_OPT = "@claude_hide_done"              # 「応答完了」の印を出さ�
 MAIN_STYLE = {"bg": "#3d0b4a"}
 MAIN_OPTS = ("window-style", "window-active-style")
 MAIN_MARK = "@board_main_style"             # メインのペインに、このスクリプトが付けた地の色の控え
+# 下の段の担当のペインと、空きの区画(ダミー)の地の色。設定の card_style、dummy_style にあるときだけ付ける
+BG_OPTS = ("window-style", "window-active-style")
+BG_MARK = "@board_bg"                       # 担当のペインと空きの区画に、このスクリプトが付けた地の色の控え
 COLOR = re.compile(r"^(#[0-9a-fA-F]{6}|colou?r\d{1,3}|[a-z]+)$")
 FMT = "\t".join("#{%s}" % x for x in (
     "pane_id", "@board_slot", "@board_dummy", "@board_root", "pane_left", "pane_top",
-    "pane_width", "pane_height", "pane_dead", "@board_card", "@board_role", "pane_active"))
+    "pane_width", "pane_height", "pane_dead", "@board_card", "@board_role", "pane_active", BG_MARK, "@claude_state"))
+FIELDS = 14
 
 
 def tmux(*args):
@@ -83,7 +92,8 @@ def sizes(w, h, n=ROW):
     """ウィンドウの桁数と行数から、区画の大きさを出す(n は、下の段の区画の数)。小さすぎるときは None。
 
     cell: 下の段の区画の幅(右端を除く)。last: 右端の区画の幅。bottom: 下の段の高さ。
-    liaison: 連絡係の幅(下の段が 3 つのときの、右端の区画と同じ幅。縦の線がそろう)。
+    liaison: 連絡係の幅(下の段を ROW_MAX に分けたときの、右端の区画と同じ幅。幅のおよそ 5 分の 1。
+    下の段が ROW_MAX のときに、縦の線がそろう。狭いウィンドウでも、MIN_CELL より狭くしない)。
     区画のあいだの線が 1 桁・1 行を使う。
     """
     cell = (w - (n - 1)) // n
@@ -91,7 +101,8 @@ def sizes(w, h, n=ROW):
     bottom = h * BOTTOM // 100
     if cell < MIN_CELL or bottom < MIN_LINES or h - bottom - 1 < MIN_LINES:
         return None
-    return {"cell": cell, "last": last, "bottom": bottom, "liaison": w - (ROW - 1) * ((w - (ROW - 1)) // ROW + 1)}
+    liaison = max(MIN_CELL, w - (ROW_MAX - 1) * ((w - (ROW_MAX - 1)) // ROW_MAX + 1))
+    return {"cell": cell, "last": last, "bottom": bottom, "liaison": liaison}
 
 
 def _cwd():
@@ -109,7 +120,8 @@ def scan(main=None):
 
     返すもの: main(メインのペイン)、win、w、h、zoomed、fixed(大きさを直したときの、下の段の区画の数)、
     active(フォーカスのあるペイン。ズーム中なら、ズームしているペイン)、liaison(連絡係の区画。なければ None)、
-    row(下の段の区画。左から)、other(この並びにないペイン)。区画は、id、dummy、left、width、card、role などを持つ。
+    row(下の段の区画。左から)、other(この並びにないペイン)。区画は、id、dummy、left、width、card、role、
+    bg(このスクリプトが付けた地の色の控え)、idle(待機中か)などを持つ。
     """
     main = main or me()
     if not main:
@@ -127,7 +139,7 @@ def scan(main=None):
     root = os.path.realpath(str(common.ROOT))
     for line in out.splitlines():
         r = line.split("\t")
-        if len(r) != 12:
+        if len(r) != FIELDS:
             continue
         if r[11] == "1":
             v["active"] = r[0]
@@ -135,7 +147,7 @@ def scan(main=None):
             continue
         p = {"id": r[0], "slot": r[1], "dummy": r[2] == "1", "mine": bool(r[3]) and os.path.realpath(r[3]) == root,
              "left": int(r[4] or 0), "top": int(r[5] or 0), "width": int(r[6] or 0), "height": int(r[7] or 0),
-             "dead": r[8] == "1", "card": r[9], "role": r[10]}
+             "dead": r[8] == "1", "card": r[9], "role": r[10], "bg": r[12], "idle": r[13] == "idle"}
         if p["mine"] and p["slot"] == SLOT_L and not v["liaison"]:
             v["liaison"] = p
         elif p["mine"] and p["slot"] == SLOT_R:
@@ -151,6 +163,7 @@ def _mark_dummy(pane, slot):
     tmux("set-option", "-p", "-t", pane, "@board_root", str(common.ROOT))
     tmux("set-option", "-p", "-t", pane, "@board_dummy", "1")
     tmux("select-pane", "-t", pane, "-T", TITLE[slot])  # -T は、題名を付けるだけ(フォーカスは動かない)
+    paint_bg(pane, bg_style("dummy_style"), "")         # 作ったばかりか、色と印を外したあとなので、控えは空
 
 
 def _new(target, how, size, slot, zoomed):
@@ -244,6 +257,7 @@ def ensure(say=None, create=True):
         say("決まった並びの区画を、作りきれなかった(ウィンドウに、場所が足りない)")
     if not os.environ.get("BOARD_CARD") and not common.is_liaison():
         paint_main(v["main"], main_style())
+        repaint(v)
     return v
 
 
@@ -309,6 +323,8 @@ def take(pane, run, title):
     if rc != 0:
         return False
     tmux("set-option", "-p", "-u", "-t", pane, "@board_dummy")
+    for opt in BG_OPTS + (BG_MARK,):   # 空きの区画の地の色を外す(入れた中身の色は、呼ぶ側が付ける)
+        tmux("set-option", "-p", "-u", "-t", pane, opt)
     tmux("select-pane", "-t", pane, "-T", title.replace("#", "##"))
     return True
 
@@ -410,6 +426,48 @@ def paint_main(pane, st):
     return True
 
 
+def bg_style(key, cfg=None):
+    """担当のペイン(card_style)か、空きの区画(dummy_style)の地の色。設定に {"bg": 色} がなければ None(色を付けない)。"""
+    s = (common.config() if cfg is None else cfg).get(key)
+    if isinstance(s, dict) and isinstance(s.get("bg"), str) and COLOR.match(s["bg"]):
+        return {"bg": s["bg"]}
+    return None
+
+
+def paint_bg(pane, st, mark):
+    """区画に、地の色を付ける(文字の色と枠の線は、変えない)。付けた・外したら True。
+
+    mark は、いまの控え(BG_MARK の値。付けていなければ、空)。控えが st と同じなら、何もしない。
+    st が None(設定に色がない)のときは、前にこのスクリプトが付けた色を外す。
+    """
+    want = "bg=" + st["bg"] if st else ""
+    if not pane or (mark or "") == want:
+        return False
+    for opt in BG_OPTS + (BG_MARK,):
+        if want:
+            tmux("set-option", "-p", "-t", pane, opt, want)
+        else:
+            tmux("set-option", "-p", "-u", "-t", pane, opt)
+    return True
+
+
+def repaint(v, cfg=None):
+    """空きの区画と、下の段の担当のペインの地の色を、設定(dummy_style、card_style)に合わせる。
+
+    控えが設定と違う区画だけを直すので、設定をあとから書いても・消しても、次に並びを確かめるときに効く。
+    待機中(@claude_state が idle)の区画は、触らない(30-tmux の skill が、待機中だけ地の色を替えていて、
+    終わったときに、覚えておいた前の色に戻すため)。連絡係のペインの色は、paint が付ける(ここでは触らない)。
+    """
+    cfg = common.config() if cfg is None else cfg
+    styles = {True: bg_style("dummy_style", cfg), False: bg_style("card_style", cfg)}
+    for p in [v["liaison"]] + v["row"] if v else []:
+        if not p or p["dead"] or p["idle"] or not (p["dummy"] or (p["slot"] == SLOT_R and p["card"])):
+            continue
+        st = styles[p["dummy"]]
+        if paint_bg(p["id"], st, p["bg"]):
+            p["bg"] = "bg=" + st["bg"] if st else ""
+
+
 def _swap(src, dummy, slot, zoomed):
     """別の場所にあるペイン(src)を、ダミーの区画と入れ替える。入れ替わったダミーは、閉じる。"""
     z = ["-Z"] if zoomed else []
@@ -468,6 +526,7 @@ def adopt(say=None, liaison=None, cards=None):
     if zoomed_pane and not v["zoomed"]:   # 並べ直しで解けたズームを、戻す
         tmux("resize-pane", "-Z", "-t", zoomed_pane)
         v = scan() or v
+    repaint(v)   # 区画に入れた担当のペインに、地の色を付ける
     return v
 
 

@@ -77,6 +77,7 @@
       - メインのウィンドウを、決まった並び(上の段にメインと連絡係、下の段に担当のペインが 3 つ)にする。メインが、最初に実行する。
         空いている区画には、ダミーのペイン(dummy.py)を置く。別のタブなどで開いている連絡係と担当のペインは、区画に入れる
         (ペインの中の会話は、そのまま続く)。区画の大きさも、決まった大きさに直す。何度実行してもよい
+      - 設定に card_style、dummy_style があれば、下の段の担当のペインと、空きの区画に、地の色を付ける
 
 BOARD_CARD があるセッション(担当のペイン)で変わること:
   - card.py は、そのカードだけを書ける。続けて実行する board-check.py は、そのカードの課題だけを確かめる
@@ -541,6 +542,7 @@ def open_pane(no, note, place, command=None, model=None, effort=None, judge=None
         slot = layout.free(v)
         if slot and layout.take(slot["id"], full, name):
             pane, where = slot["id"], "下の段の、左から %d 番目(下の段は %d 等分)" % (v["row"].index(slot) + 1, len(v["row"]))
+            layout.paint_bg(pane, layout.bg_style("card_style", cfg), "")   # 設定に色があるときだけ、地の色を付ける
         elif v:
             place = "--window"
             print("下の段がいっぱい(%d つ)なので、新しいタブに開く" % len(v["row"]))

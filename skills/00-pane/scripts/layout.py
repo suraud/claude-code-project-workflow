@@ -20,8 +20,11 @@
   @board_dummy(ダミーのときだけ 1)。メインのペインは、このスクリプトを実行したペイン(環境変数 TMUX_PANE)
 - 利用者が tmux で区画を直接閉じたときは、次に pane.py を使うときか、メインの次の発言のときに(hook が)、ダミーを足す
 - 大きさは、桁数と行数で指定する(割合で指定すると、ウィンドウがズーム中のときに、ずれるため)。
-  ズーム中は、ズームを解かずに区画を作る。大きさの直し(resize-pane)は、ズームを解くので、ズーム中はしない
-  (ズームを解いたあと、次に pane.py を使うときか、メインの次の発言のときに直す)
+  ズーム中は、ズームを解かずに区画を作る。大きさの直し(resize-pane)は、ズームを解くので、ズーム中は、
+  「ズームを解く、大きさを直す、ズームを戻す」を、1 回の tmux の呼び出しにまとめる(tmux は、命令の並びを
+  全部こなしてから画面を描くので、ズームを解いた画面は出ない)
+- 区画の位置と大きさは、ウィンドウの並びの記録(window_layout)から読む。tmux は、ズーム中のペインの
+  pane_left を 0、pane_width をウィンドウの幅で返すので、そちらを読むと、ズーム中に並び順と幅を取り違える
 - 大きさを直すのは、区画の数が変わったときと、pane.py layout のときだけ。どの数で直したかを、ウィンドウの
   オプション @board_fixed に控える(利用者が手で変えた大きさを、発言のたびに戻さないため)
 - 並びを作る・確かめるたびに、メインのペインに地の色を付ける(paint_main。設定の main_style で替える・切る)
@@ -66,6 +69,8 @@ FMT = "\t".join("#{%s}" % x for x in (
     "pane_id", "@board_slot", "@board_dummy", "@board_root", "pane_left", "pane_top",
     "pane_width", "pane_height", "pane_dead", "@board_card", "@board_role", "pane_active", BG_MARK, "@claude_state"))
 FIELDS = 14
+# window_layout の、ペインの 1 つ分(幅x高さ,左,上,ペインの番号)。区画をまとめる枠(後ろが [ か {)には、合わない
+CELL = re.compile(r"(\d+)x(\d+),(\d+),(\d+),(\d+)(?=[,\]}]|$)")
 
 
 def tmux(*args):
@@ -115,22 +120,33 @@ def dummy_cmd(slot):
     return " ".join(shlex.quote(x) for x in run)
 
 
+def cells(lay):
+    """window_layout から、ペインごとの位置と大きさを読む。{ペインの番号: (左, 上, 幅, 高さ)}。
+
+    ズーム中も、ズームを解いたときの並びが入っている(pane_left などは、ズーム中のペインだけ、画面いっぱいの値になる)。
+    """
+    return {"%" + m.group(5): (int(m.group(3)), int(m.group(4)), int(m.group(1)), int(m.group(2)))
+            for m in CELL.finditer(lay or "")}
+
+
 def scan(main=None):
     """メインのウィンドウを読む。読めなければ None。
 
     返すもの: main(メインのペイン)、win、w、h、zoomed、fixed(大きさを直したときの、下の段の区画の数)、
     active(フォーカスのあるペイン。ズーム中なら、ズームしているペイン)、liaison(連絡係の区画。なければ None)、
     row(下の段の区画。左から)、other(この並びにないペイン)。区画は、id、dummy、left、width、card、role、
-    bg(このスクリプトが付けた地の色の控え)、idle(待機中か)などを持つ。
+    bg(このスクリプトが付けた地の色の控え)、idle(待機中か)などを持つ。left、top、width、height は、
+    ズームを解いたときの値(cells)。
     """
     main = main or me()
     if not main:
         return None
     rc, out = tmux("display-message", "-p", "-t", main,
-                   "#{window_id}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{@board_fixed}")
+                   "#{window_id}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}\t#{@board_fixed}\t#{window_layout}")
     r = out.split("\t")
-    if rc != 0 or len(r) != 5 or not r[1].isdigit() or not r[2].isdigit():
+    if rc != 0 or len(r) != 6 or not r[1].isdigit() or not r[2].isdigit():
         return None
+    geo = cells(r[5])
     v = {"main": main, "win": r[0], "w": int(r[1]), "h": int(r[2]), "zoomed": r[3] == "1", "fixed": r[4],
          "active": None, "liaison": None, "row": [], "other": []}
     rc, out = tmux("list-panes", "-t", v["win"], "-F", FMT)
@@ -145,8 +161,9 @@ def scan(main=None):
             v["active"] = r[0]
         if r[0] == main:
             continue
+        left, top, width, height = geo.get(r[0]) or (int(r[4] or 0), int(r[5] or 0), int(r[6] or 0), int(r[7] or 0))
         p = {"id": r[0], "slot": r[1], "dummy": r[2] == "1", "mine": bool(r[3]) and os.path.realpath(r[3]) == root,
-             "left": int(r[4] or 0), "top": int(r[5] or 0), "width": int(r[6] or 0), "height": int(r[7] or 0),
+             "left": left, "top": top, "width": width, "height": height,
              "dead": r[8] == "1", "card": r[9], "role": r[10], "bg": r[12], "idle": r[13] == "idle"}
         if p["mine"] and p["slot"] == SLOT_L and not v["liaison"]:
             v["liaison"] = p
@@ -179,26 +196,38 @@ def _new(target, how, size, slot, zoomed):
 def fix(v):
     """区画の大きさを、決まった大きさに直す(下の段は、いまの区画の数で等分)。(直せる状態だったか)。
 
-    ズーム中は、直さない(resize-pane が、ズームを解くため)。もう決まった大きさなら、何も動かさない。
+    もう決まった大きさなら、何も動かさない。ズーム中は、resize-pane がズームを解くので、「ズームを解く、
+    大きさを直す、ズームを戻す」を、1 回の tmux の呼び出しにまとめる(解いた画面を、出さないため)。
     """
     sz = sizes(v["w"], v["h"], len(v["row"]) or ROW)
-    if v["zoomed"] or not sz or not v["liaison"] or len(v["row"]) < ROW:
+    if not sz or not v["liaison"] or len(v["row"]) < ROW or (v["zoomed"] and not v["active"]):
         return False
     want = [sz["cell"]] * (len(v["row"]) - 1) + [sz["last"]]
     if ([p["width"] for p in v["row"]] == want and v["liaison"]["width"] == sz["liaison"]
             and all(p["height"] == sz["bottom"] for p in v["row"])):
         return True
-    tmux("resize-pane", "-t", v["row"][0]["id"], "-y", str(sz["bottom"]))
-    tmux("resize-pane", "-t", v["liaison"]["id"], "-x", str(sz["liaison"]))
-    for p in v["row"][:-1]:
-        tmux("resize-pane", "-t", p["id"], "-x", str(sz["cell"]))
+    steps = [["resize-pane", "-t", v["row"][0]["id"], "-y", str(sz["bottom"])],
+             ["resize-pane", "-t", v["liaison"]["id"], "-x", str(sz["liaison"])]]
+    steps += [["resize-pane", "-t", p["id"], "-x", str(sz["cell"])] for p in v["row"][:-1]]
+    if not v["zoomed"]:
+        for step in steps:
+            tmux(*step)
+        return True
+    zoom = ["resize-pane", "-Z", "-t", v["active"]]   # ズーム中のペインは、フォーカスのあるペイン
+    args = []
+    for step in [zoom] + steps + [zoom]:
+        args += ([";"] if args else []) + step
+    tmux(*args)
+    # 途中の命令が失敗すると、tmux は残りを実行しない。ズームが解けたままなら、戻す
+    if tmux("display-message", "-p", "-t", v["win"], "#{window_zoomed_flag}") == (0, "0"):
+        tmux(*zoom)
     return True
 
 
 def settle(v, force=False):
     """区画の数が、前に大きさを直したときと違えば、大きさを直す(force なら、いつも)。(scan の結果)。
 
-    ズーム中で直せなかったときは、控えを空にして、次の機会に直す。
+    直せなかったときは、控えを空にして、次の機会に直す。
     """
     n = str(len(v["row"]))
     if not force and v["fixed"] == n:

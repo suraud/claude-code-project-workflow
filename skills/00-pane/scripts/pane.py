@@ -662,7 +662,7 @@ def layout_cmd():
     if lp:
         layout.paint(lp, layout.style(cfg))
         layout.quiet(lp)
-    print(layout.describe(v) + ("(ズーム中。区画の大きさは、ズームを解いてから pane.py layout で直る)" if v["zoomed"] else ""))
+    print(layout.describe(v))
     subprocess.run([sys.executable, str(common.SCRIPTS / "pane_hook.py"), "main", "on"])
     return 0
 

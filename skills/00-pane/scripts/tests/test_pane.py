@@ -2420,10 +2420,8 @@ else:
         rc, out = pane_py(env, "open", "4", "--command", "sleep", "900")
         zoomed = shape(main)[4]
         tm("resize-pane", "-Z", "-t", main)
-        uneven = not exact(main)
-        run("prompt", {"session_id": "sess-layout", "prompt": "こんにちは"}, env)
-        check("open: ズーム中に 4 つ目を開いても、ズームを解かない。ズームを解いたあと、メインの次の発言のときに、4 等分に直る",
-              rc == 0 and zoomed and uneven and [p["card"] for p in shape(main)[1]] == ["2", "3", "1", "4"] and exact(main))
+        check("open: ズーム中に 4 つ目を開いても、ズームは残る。ズームを解いた時点で、もう 4 等分になっている(メインの発言を待たない)",
+              rc == 0 and zoomed and [p["card"] for p in shape(main)[1]] == ["2", "3", "1", "4"] and exact(main))
         tm("kill-pane", "-t", shape(main)[1][3]["id"])
         run("prompt", {"session_id": "sess-layout", "prompt": "こんにちは"}, env)
         check("直す: 4 等分のときに、直接閉じられたら、メインの次の発言のときに、3 等分に直る",
@@ -2439,6 +2437,32 @@ else:
         tm("resize-pane", "-Z", "-t", main)
         check("close: ズーム中に、4 等分から閉じても、3 等分に直して、ズームを戻す",
               rc == 0 and zoomed and [p["card"] for p in shape(main)[1]] == ["2", "3", "1"] and exact(main))
+        # 右端の担当のペインをズームしたまま、4 つ目・5 つ目を開く(tmux は、ズーム中のペインの pane_left を 0 で返す)
+        right = shape(main)[1][2]["id"]
+        tm("select-pane", "-t", right)
+        tm("resize-pane", "-Z", "-t", right)
+        rc4, out = pane_py(env, "open", "4", "--command", "sleep", "900")
+        zoomed4 = shape(main)[4]
+        rc5, out = pane_py(env, "open", "5", "--command", "sleep", "900")
+        zoomed5 = shape(main)[4] and tm("display-message", "-p", "-t", right, "#{pane_active}") == "1"
+        tm("resize-pane", "-Z", "-t", right)
+        check("open: 右端の担当のペインがズーム中でも、4 つ目・5 つ目は右端に付き、ズームを解いた時点で等分になっている(ズームは、元のペインに残る)",
+              rc4 == 0 and rc5 == 0 and zoomed4 and zoomed5 and not shape(main)[4]
+              and [p["card"] for p in shape(main)[1]] == ["2", "3", "1", "4", "5"] and exact(main))
+        tm("resize-pane", "-t", shape(main)[1][0]["id"], "-x", "30")
+        tm("resize-pane", "-Z", "-t", right)
+        rc, out = pane_py(env, "layout")
+        zoomed = shape(main)[4]
+        tm("resize-pane", "-Z", "-t", right)
+        check("layout: ズーム中でも、ズームを残したまま、大きさを決まったとおりに直す",
+              rc == 0 and zoomed and [p["card"] for p in shape(main)[1]] == ["2", "3", "1", "4", "5"] and exact(main))
+        check("並びの記録(window_layout)から、ペインごとの位置と大きさを読む(区画をまとめる枠は、読み飛ばす)",
+              lay.cells("7925,269x60,0,0[269x17,0,0,0,269x42,0,18{89x42,0,18,1,44x42,90,18,12}]")
+              == {"%0": (0, 0, 269, 17), "%1": (0, 18, 89, 42), "%12": (90, 18, 44, 42)}
+              and lay.cells("b8a0,80x24,0,0,3") == {"%3": (0, 0, 80, 24)} and lay.cells("") == {})
+        tm("select-pane", "-t", main)
+        pane_py(env, "close", "5", "--force")
+        pane_py(env, "close", "4", "--force")
         pane_py(env, "close", "1", "--force")
 
         row = shape(main)[1]

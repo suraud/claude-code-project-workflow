@@ -20,6 +20,8 @@ HTML にすること:
 - カードに、参照(🔍、見るだけ)か変更(⚠️、環境やデータを変える)の札。変更のカードは赤い枠にする
 - コマンドは黒い枠にコピーのボタン。画面の操作は「開く画面」と、押す所(「」の中)をボタンの形で出す
 - 番号付きの箇条書きは、チェックできる手順にする(チェックはブラウザに残る)
+作るときに知らせること(HTML は作る):
+- 人が時刻を入れる行に見えるのに、UTC も日本時間もない行(コードの枠の中、見出し、日付だけの値は見ない)
 外部の読み込みはしない。生成した HTML は直接編集しない。直すときは md かこのスクリプトを直して作り直す。
 """
 import argparse
@@ -452,6 +454,29 @@ def build(md: str, issue_url: str):
     return title, day, nav_html, doc_head + "".join(out), errors
 
 
+# 人が時刻を入れる行に見えるのに、UTC も日本時間もない行を探す(止めずに知らせる)。
+# 見るのは、時刻と、入れる所を表す語が、同じ行にあるものだけ。コードの枠の中、見出し、日付だけの値は見ない
+CLOCK_RE = re.compile(r"(?<![\d:])\d{1,2}:\d{2}(?::\d{2})?(?![\d:])")
+ZONE_RE = re.compile(r"UTC|JST|GMT|日本時間|協定世界時|[+-]\d{2}:?\d{2}\b|\dZ\b")
+ENTER_RE = re.compile(r"入れる|入れて|入力|指定|選ぶ|選んで|開始日|終了日|時刻」|の時刻")
+CHECKED_RE = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?\s*に確かめた")  # 確かめた日時は、人の作業の時刻なので見ない
+
+
+def zoneless_lines(md: str) -> list[str]:
+    """人が時刻を入れる行のうち、UTC か日本時間かがないものの「行の番号と、文」。"""
+    out, code = [], False
+    for i, line in enumerate(md.splitlines(), 1):
+        if line.lstrip().startswith("```"):
+            code = not code
+            continue
+        if code or line.startswith("#"):
+            continue
+        text = CHECKED_RE.sub("", line)
+        if CLOCK_RE.search(text) and ENTER_RE.search(text) and not ZONE_RE.search(text):
+            out.append("%d 行目: %s" % (i, line.strip()[:120]))
+    return out
+
+
 def project_name(src: Path) -> str:
     """md の場所から、プロジェクトのフォルダ名を探す(CLAUDE.md か .git のある、いちばん近いフォルダ)。"""
     for d in [src.resolve().parent, *src.resolve().parents]:
@@ -468,7 +493,8 @@ def main():
     a = ap.parse_args()
     src = Path(a.src)
     dst = Path(a.dst) if a.dst else src.with_suffix(".html")
-    title, day, nav, body, errors = build(src.read_text(encoding="utf-8"), a.issue_url)
+    md = src.read_text(encoding="utf-8")
+    title, day, nav, body, errors = build(md, a.issue_url)
     if errors:
         sys.exit("HTML を作らずに止めました:\n" + "\n".join("- " + e for e in errors))
     page_title = f"{project_name(src)} {title.replace('`', '')}"
@@ -480,6 +506,10 @@ def main():
             f"<script>{JS}</script></body></html>\n")
     dst.write_text(page, encoding="utf-8")
     print(dst)
+    zoneless = zoneless_lines(md)
+    if zoneless:
+        print("時刻に、UTC か日本時間かがない行(人が時刻を入れる所なら、同じ行に書く。入れる所でなければ、直さなくてよい):\n"
+              + "\n".join("- " + x for x in zoneless), file=sys.stderr)
 
 
 if __name__ == "__main__":

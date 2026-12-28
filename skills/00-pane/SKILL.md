@@ -24,7 +24,7 @@ disable-model-invocation: true
 
 1. `docs/00_前提/タスクボード.md` があることを確かめる。なければ、先にタスクボードを作るかを聞く
 2. プロジェクトの `.claude/settings.json` に、下の hook を足す(すでにある hook は残す)
-3. プロジェクトの `CLAUDE.md` の参照先に `~/.claude/skills/00-pane/pane.md` を足し(読むとき: メインは、ペインを開く・閉じる・見回る前。担当のペインと連絡係は、最初に)、下の「CLAUDE.md に足す決まり」を足す
+3. プロジェクトの `CLAUDE.md` の参照先に `~/.claude/skills/00-pane/pane.md` を足し(読むとき: メインは、ペインを開く・閉じる・見回る前。連絡係は、最初に。担当のペインは、最初に `pane.py guide` で、要る章だけを読む)、下の「CLAUDE.md に足す決まり」を足す
 4. プロジェクトごとの値が要るかを聞き、要るなら `.claude/00-pane.json` を作る(下の「設定」)
 5. `.gitignore` に、下の「状態のファイル」を足す
 6. `python3 ~/.claude/skills/00-pane/scripts/tests/test_pane.py` が通ることを確かめる
@@ -47,10 +47,16 @@ disable-model-invocation: true
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "~/.claude/skills/00-pane/scripts/pane_hook.py stop 2>/dev/null || true", "timeout": 10 } ] }
+    ],
+    "SessionStart": [
+      { "matcher": "compact",
+        "hooks": [ { "type": "command", "command": "~/.claude/skills/00-pane/scripts/pane_hook.py start 2>/dev/null || true", "timeout": 10 } ] }
     ]
   }
 }
 ```
+
+`SessionStart` の hook は、自動のまとめ(compact)のあとに、担当のペインに、役割の文の全文と、カードの全体を出し直させる(ふだんは、短い形で渡すため)。登録しなくても動く。そのときは、出し直しが、発言 10 回ごと・30 分ごとだけになる。
 
 hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` には登録しない)。タスクボードのないプロジェクトで実行されても、何もしない。
 
@@ -80,6 +86,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | `pane.py tell <宛先> '<知らせ>' [--fyi] [--ask]` | 知らせを、宛先(連絡係、メイン、カードの番号、`all`)の箱に入れて届ける。利用者は運ばない | どれも(担当のペインは、連絡係あてだけ) |
 | `pane.py inbox [--peek]` | 自分あての未読の知らせを出す | 連絡係 |
 | `pane.py liaison <open\|close>` | 連絡係のペインを、メインの右の区画に開く・閉じる(`pane.py open` が、開いていなければ一緒に開く) | メイン |
+| `pane.py guide [judge\|request]` | 進め方の文書(`pane.md`)のうち、担当のペインに要る章(1・3・4・5 章)だけを出す。`judge` で判断だけのペインの節、`request` で依頼のペインの節も出す。最初の指示が、この命令で読ませる | 担当のペイン |
 | `pane.py layout` | メインのウィンドウを、決まった並びにする。別の場所で開いている連絡係と担当のペインを、区画に入れる。区画の大きさを直す | メイン |
 | `card.py move <番号> '<動き>' [--note '<細部>']` | 「最後の動き」を書く。前の動きと細部を `タスクボード_経緯.md` に移す | どちらも |
 | `card.py to <番号> <やる\|待ち\|手が空いたら>` | カードを別の列の先頭へ移す。「対応中」の節のカードは、「戻る先」の行を書き換える | どちらも |
@@ -98,6 +105,8 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 {
   "model": "claude-opus-5-6",
   "effort": "high",
+  "pane_args": ["--disallowedTools", "mcp__使わないサーバーの名前"],
+  "pane_env": { "ENABLE_CLAUDEAI_MCP_SERVERS": "false" },
   "first_note": "担当のペインの最初の指示に足す文",
   "pane_note": "担当のペインに、発言のたびに渡す文に足す文",
   "main_note": "メインに、発言のたびに渡す文に足す文",
@@ -120,6 +129,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | 値 | 使われ方 |
 |---|---|
 | `model`、`effort` | 担当のペインの claude を起動するときのモデルと effort。なければ、指定せずに起動する |
+| `pane_args`、`pane_env` | 担当のペインの claude の起動だけに足す、引数(文字の並び)と、環境変数(名前と文字の値の組)。ペインで使わない MCP やスキルを、その起動だけ読み込まないために使う(下の「担当のペインで読み込むものを絞る」)。利用者の設定は変えない。メインと連絡係の起動には、足さない。形が違うと、その設定を使わずに開き、`pane.py open` がそう出す。なければ、何も足さない |
 | `first_note`、`pane_note`、`main_note` | そのプロジェクトだけの決まりを、決まった文に足す |
 | `liaison` | `false` にすると、`pane.py open` が連絡係を開かない(担当のペインは、気づいたことを、報告に「メインへ:」で書く)。なければ、開く |
 | `judge` | `true` にすると、判断だけのペイン(`pane.md` の 2-8)を、メインが利用者に確かめずに開き、「閉じてよい」の知らせで閉じてよい、と hook が渡す。なければ(`false`)、開く前と閉じる前に、利用者に聞く。`pane.py open --judge` は、どちらでも使える |
@@ -133,6 +143,20 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 | `auto_issue_re`、`auto_sender_re` | `board-check.py` が、お知らせの注意から除く、自動の課題の件名と、送り主の名前の正規表現 |
 | `project_tags` | 項目の先頭の `[ALL]` のような呼び名と、課題キーの先頭の対応。「課題」の行の漏れを見るのに使う |
 | `local` | プロジェクトだけの点検のファイル(既定は `scripts/pane_local.py`)。プロジェクトのフォルダの中のパスだけを書ける。外を指すパス(絶対パス、`../`、外へ出るリンク)は、読み込まない |
+
+## 担当のペインで読み込むものを絞る
+
+担当のペインは、開いた時点で、利用者のふだんのセッションと同じ MCP とスキルを読み込む。カードの仕事で使わないものが多いと、そのぶん、コンテキストが早く埋まる。設定の `pane_args` と `pane_env` で、担当のペインの起動だけ、読み込むものを絞れる。何を外すかは、そのプロジェクトのペインが実際に使っているものを見て、利用者が決める。
+
+| 外すもの | 書き方 | 効き方 |
+|---|---|---|
+| MCP のサーバー(1 つずつ) | `pane_args` に `"--disallowedTools", "mcp__<サーバーの名前>", ...` | そのサーバーの道具の定義と名前が、コンテキストに入らない。claude.ai のコネクターは `mcp__claude_ai_<名前>`、プラグインのサーバーは `mcp__plugin_<プラグイン>_<サーバー>`(名前の中の空白と記号は `_`) |
+| claude.ai のコネクター(全部) | `pane_env` に `"ENABLE_CLAUDEAI_MCP_SERVERS": "false"` | コネクターを、1 つも読み込まない |
+| プラグイン(スキルと MCP ごと) | `pane_args` に `"--settings", "{\"enabledPlugins\":{\"<プラグイン>@<マーケット>\":false}}"` | そのプラグインのスキルと MCP のサーバーが、読み込まれない。同じプラグインの MCP を使うなら、切らない |
+
+- `--disallowedTools` は、値をいくつでも取る。`pane_args` の終わりに置いてよい(スクリプトが、題名と最初の指示を、そのあとに付ける)
+- スキルを 1 つずつ外す設定(`skillOverrides`)は、`--settings` に書いても効かなかった(Claude Code 2.1.358 で確かめた)。プラグインのスキルは、プラグインごとに切る
+- 効いたかは、`claude -p <短い指示> --output-format stream-json --verbose` に同じ引数を足して、最初の行(読み込まれた道具・サーバー・スキルの一覧)と、返ってくる usage で確かめる。Claude Code の版が上がると、効き方が変わることがある
 
 ## プロジェクトだけの点検
 
@@ -156,7 +180,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 
 ## 状態のファイル
 
-プロジェクトの `.claude/` の下に作る。git には入れない。
+プロジェクトの `.claude/` の下に作る。git には入れない。`pane-log/` には、やり取りの控え(`<番号>.jsonl`)と、hook がそのペインに前に渡した文の控え(`<番号>.seen.json`)が入る。
 
 ```
 .claude/board-cards.json

@@ -1499,7 +1499,9 @@ check("担当のペイン: 送ったことのないペイン、古い知らせ�
 (_pl / "48.jsonl").write_text(json.dumps({"t": _iso(_now - 50), "who": "利用者", "text": "開き直した"}, ensure_ascii=False) + "\n", encoding="utf-8")
 check("担当のペイン: ペインを開く前に送った知らせ(前に開いていたペインの分)では、渡さない", "の件を連絡係に送っている" not in pane_out("48"))
 check("担当のペイン: 毎回渡す文で、連絡係に送るものに、利用者がこのペインで言った、ほかのカードの答え・決定・した事を入れる",
-      "利用者がこのペインで言った、ほかのカードに関わる答え・決定・した事" in out)
+      "ほかのカードに関わる気づき・答え・決定・した事と、仕組みの気づきは、報告に書かずに" in pane_out("36")   # 短い形の回にも、要点が出る
+      and "利用者がこのペインで言った、ほかのカードに関わる答え・決定・した事"
+      in run("prompt", {"session_id": "P36-first", "prompt": "こんにちは"}, env=dict(tenv, BOARD_CARD="36", HOOK_GATE_PANES="36"))[1])   # 全文の回(開き直したペイン)
 check("担当のペイン: 項目が残っていないときは、「閉じてよい」と報告する前に、送ったかを確かめるよう渡す(項目があるペインには、渡さない)",
       "「閉じてよい」と報告する前に" in pane_out("48") and "「閉じてよい」と報告する前に" not in out)
 check("メインと連絡係には、渡さない",
@@ -1730,6 +1732,118 @@ if _cfg_old is None:
 else:
     _cfgp.write_text(_cfg_old, encoding="utf-8")
 check("判断だけ(hook): 担当のペインには、メインの例外の文を渡さない", "確かめずに開いてよい" not in pane_out("36"))
+
+print("== 15. 担当のペインのコンテキストを減らす(見る点 24・25、pane.py guide、起動に足す引数と環境変数)")
+T15 = Path(tempfile.mkdtemp(prefix="t15-"))
+p15, s15 = T15 / "proj", T15 / "state"
+for sub in ("docs/00_前提", ".claude", "scripts"):
+    (p15 / sub).mkdir(parents=True)
+s15.mkdir()
+b15 = p15 / "docs/00_前提/タスクボード.md"
+b15.write_text(
+    "# タスクボード\n\n## 自分がやる・決める\n\n"
+    "- #61 自分のカード\n  - 期限: 2030-01-10\n  - 次にやること: 案を見せる\n  - 最後の動き: 2026-12-01 09:00 始めた\n"
+    "  - [ ] 1. 案を作る\n  - [ ] 2. 見せる\n\n"
+    "- #62 ほかのカード\n  - 次にやること: 返事を読む\n  - 最後の動き: 2026-12-01 09:00 始めた\n  - [ ] 1. 読む\n", encoding="utf-8")
+e15 = dict(os.environ, BOARD_ROOT=str(p15), HOOK_GATE_STATE=str(s15), HOOK_GATE_PANES="61,62")
+e61, e62 = dict(e15, BOARD_CARD="61"), dict(e15, BOARD_CARD="62")
+_t15 = [time.time() + 10]
+FULL_ROLE, SHORT_ROLE = "仕事の中身の決まり", "要点(決まりの全文は、前に渡したとおり"
+FULL_CARD, SHORT_CARD = "いま書き換えたカードの全体", "番の「最後の動き」を書いた"
+
+
+def write15(old, new):
+    """にせのタスクボードを書き換える(書き換えた時刻を、前より後ろにする)。"""
+    text = b15.read_text(encoding="utf-8")
+    assert text.count(old) == 1, old
+    b15.write_text(text.replace(old, new), encoding="utf-8")
+    _t15[0] += 2
+    os.utime(b15, (_t15[0], _t15[0]))
+
+
+def post15(sid, env):
+    return run("posttool", {"session_id": sid, "tool_name": "Bash", "tool_input": {"command": "ls"}}, env=env)[1]
+
+
+def say15(sid, env, text="こんにちは"):
+    return run("prompt", {"session_id": sid, "prompt": text}, env=env)[1]
+
+
+o1, _o = say15("A61", e61), say15("B62", e62)
+check("役割の文: 最初の回は、全文と、済んでいない項目の一覧を渡す", FULL_ROLE in o1 and SHORT_ROLE not in o1 and "- 1. 案を作る" in o1)
+o2 = say15("A61", e61)
+check("役割の文: 2 回目からは、短い形(このカードだけ、人に出す手前で止まる、連絡係へ、カードを書く)",
+      SHORT_ROLE in o2 and FULL_ROLE not in o2 and "カード 61 番の担当" in o2 and "次の候補も、このカードの項目から" in o2
+      and "人に出す・環境を変える・課題管理などに入力する手前で止まり、案を見せる" in o2
+      and "pane.py tell 連絡係" in o2 and "card.py move 61" in o2 and len(o2) < len(o1) / 2)
+check("役割の文: 短い形の回は、項目が変わっていなければ、件数だけ", "済んでいない項目: 2 件(前に渡したときから変わっていない)" in o2 and "- 1. 案を作る" not in o2)
+write15("09:00 始めた\n  - [ ] 1. 案を作る", "10:00 案を作った\n  - [ ] 1. 案を作る")   # 61 番の「最後の動き」だけ
+o62, o61 = post15("B62", e62), post15("A61", e61)
+check("カード: ほかのペインが書き換えたカードは、先に hook が動いても、渡さない", o62.strip() == "")
+check("カード: 書いた本人には、あとから hook が動いても、渡す(そのペインで最初の書き換えは、全体)",
+      FULL_CARD in o61 and "- #61 自分のカード" in o61 and "- [ ] 1. 案を作る" in o61 and "#62" not in o61)
+check("カード: 同じ中身では、もう渡さない", post15("A61", e61).strip() == "")
+write15("10:00 案を作った", "10:30 見せた")
+o = post15("A61", e61)
+check("カード: 「最後の動き」だけの書き換えでは、短い形(期限、次にやること、済んでいない項目の数)",
+      SHORT_CARD in o and FULL_CARD not in o and "  - 期限: 2030-01-10" in o and "  - 次にやること: 案を見せる" in o
+      and "済んでいない項目 2 件" in o and "案を作る" not in o and "10:30" not in o)
+write15("  - [ ] 1. 案を作る", "  - [x] 1. 案を作る")
+o = post15("A61", e61)
+check("カード: ほかの行が変わったら、全体を渡す", FULL_CARD in o and "済みの項目 1 件は省略" in o and "- [ ] 2. 見せる" in o)
+o = say15("A61", e61)
+check("役割の文: 短い形の回でも、項目が変わったら、一覧を渡す", SHORT_ROLE in o and "- 2. 見せる" in o and "変わっていない" not in o)
+_seen = s15 / "pane-log" / "61.seen.json"
+_d = json.loads(_seen.read_text(encoding="utf-8"))
+_d["card"]["full"] = time.time() - 1900
+_seen.write_text(json.dumps(_d, ensure_ascii=False), encoding="utf-8")
+write15("10:30 見せた", "11:10 返事を待つ")
+check("カード: 前に全体を渡してから 30 分たったら、「最後の動き」だけの書き換えでも、全体を渡す", FULL_CARD in post15("A61", e61))
+run("start", {"session_id": "A61", "source": "startup"}, env=e61)
+check("まとめのあと: セッションの最初(まとめでない)では、控えを戻さない", SHORT_ROLE in say15("A61", e61))
+rc, out = run("start", {"session_id": "A61", "source": "compact"}, env=e61)
+write15("11:10 返事を待つ", "11:20 返事が来た")
+check("まとめのあと: 次の発言で役割の文の全文を、次の書き換えでカードの全体を、出し直す",
+      rc == 0 and out.strip() == "" and FULL_ROLE in say15("A61", e61) and FULL_CARD in post15("A61", e61) and SHORT_ROLE in say15("A61", e61))
+flags = [FULL_ROLE in say15("C61", e61) for _ in range(12)]
+check("役割の文: 開き直したペイン(別のセッション)は、全文から。そのあとは、10 回ごとに全文",
+      flags == [True] + [False] * 9 + [True, False])
+for _ in range(10):
+    say15("D61", e61)
+check("役割の文: 裏の作業の知らせ・連絡で始まった回は、10 回たっていても、短い形。次の利用者の発言で、全文",
+      SHORT_ROLE in say15("D61", e61, "<task-notification>終わった</task-notification>") and SHORT_ROLE in say15("D61", e61, "【連絡】知らせが届いた(利用者の入力ではない)")
+      and FULL_ROLE in say15("D61", e61))
+write15("11:20 返事が来た", "11:30 答えた")
+om = post15("M15", e15)
+check("カード: メイン(と、どちらでもないセッション)には、ペインが開いているカードを渡さない。そのあとでも、本人には渡す",
+      "#61" not in om and "自分のカード" in post15("D61", e61))   # D61 は、いま 61 番を開いているセッション(最初の書き換えなので、全体)
+write15("11:30 答えた", "11:40 済んだ")
+check("カード: ペインが開いていないカードは、いままでどおり、メインに渡す",
+      "- #61 自分のカード" in post15("M15", dict(e15, HOOK_GATE_PANES="")))
+g, whole = pn.guide_text(), (SCRIPTS.parent / "pane.md").read_text(encoding="utf-8")
+check("pane.py guide: 担当のペインに要る章(1・3・4・5 章)だけを出す。メインと連絡係の章、ほかの開き方の節は、出さない",
+      all(h in g for h in ("## 1. 役割", "## 3. 担当のペイン", "### 3-1.", "### 3-6.", "## 4. どのセッションでも", "## 5. 決まりを直すのは、だれか"))
+      and not any(h in g for h in ("## 2. メインの仕事", "## 6. 連絡", "## 7. 連絡係", "## 8. 仕組みの置き場所", "### 3-7.", "### 3-8."))
+      and len(g) < len(whole) / 2)
+check("pane.py guide: judge で判断だけのペインの節、request で依頼のペインの節も出す",
+      "### 3-7." in pn.guide_text("judge") and "### 3-8." not in pn.guide_text("judge")
+      and "### 3-8." in pn.guide_text("request") and "### 3-7." not in pn.guide_text("request"))
+x = subprocess.run([sys.executable, str(PANE), "guide", "request"], env=e15, capture_output=True, text=True)
+check("pane.py guide: 命令で出せる", x.returncode == 0 and x.stdout == pn.guide_text("request"))
+check("pane.py: 最初の指示は、文書の全体でなく、要る章だけを出す命令で読ませる(ふつう・判断だけ・依頼)",
+      "pane.py guide が出す文のとおり" in pn.first_prompt("63", "x") and "pane.py guide judge が出す文のとおり" in pn.first_prompt("63", "x", judge="済みか")
+      and "pane.py guide request が出す文のとおり" in pn.first_prompt("63", "x", request="a.md")
+      and not any("(1) 読む: " + pn.common.DOC in t for t in (pn.first_prompt("63", "x"), pn.first_prompt("63", "x", judge="済みか"), pn.first_prompt("63", "x", request="a.md"))))
+check("pane.py: 設定の引数は、モデルのあと、題名と最初の指示の前に足す",
+      pn.claude_cmd("名前", "指示", "claude-test-1", "high", ["--disallowedTools", "mcp__a", "mcp__b"])
+      == ["claude", "--model", "claude-test-1", "--effort", "high", "--disallowedTools", "mcp__a", "mcp__b", "-n", "名前", "指示"])
+check("pane.py: 設定の pane_args と pane_env を、引数と「名前=値」にする。なければ、何も足さない",
+      pn.pane_launch({"pane_args": ["--settings", "{}"], "pane_env": {"X_Y": "false"}}) == (["--settings", "{}"], ["X_Y=false"], [])
+      and pn.pane_launch({}) == ([], [], []))
+check("pane.py: 形が違う設定(文字でない値、使えない名前、BOARD_CARD)は、使わずに、そう出す",
+      [len(pn.pane_launch(c)[2]) for c in ({"pane_args": "--x"}, {"pane_args": ["--x", 1]}, {"pane_env": {"A": False}}, {"pane_env": {"A B": "1"}},
+                                         {"pane_env": {"BOARD_CARD": "9"}}, {"pane_env": ["A=1"]})] == [1] * 6
+      and pn.pane_launch({"pane_args": "--x", "pane_env": {"A": "1"}})[:2] == ([], ["A=1"]))
 
 print("== 決まった並び(layout.py、dummy.py)")
 import layout as lay  # noqa: E402
@@ -2079,6 +2193,15 @@ else:
         out = pane_py(env, "open", "1", "--request", "docs/90_依頼/2026-01-05_x.md", "--command", "sleep", "900")
         check("依頼のペインとして開くと、ペインに、依頼のファイルの印が付く",
               "1 docs/90_依頼/2026-01-05_x.md" in tm("list-panes", "-a", "-F", "#{@board_card} #{@board_request}"))
+        main, env = fresh({"liaison": False, "pane_env": {"PANE_TEST_X": "設定から", "PANE_TEST_Y": "a b"}})
+        _got = Path(tempfile.mkdtemp(prefix="envgot-")) / "got.txt"
+        pane_py(env, "open", "1", "--command", "sh", "-c", 'printf "%s/%s/%s" "$PANE_TEST_X" "$PANE_TEST_Y" "$BOARD_CARD" > "$0"; sleep 900', str(_got))
+        for _ in range(50):
+            if _got.exists() and _got.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.1)
+        check("設定の pane_env の環境変数が、担当のペインの起動に付く(カードの番号も、いままでどおり付く)",
+              _got.exists() and _got.read_text(encoding="utf-8") == "設定から/a b/1")
         main, env = fresh({"liaison_style": {"border": "#00ff00"}})
         pane_py(env, "liaison", "open", "--command", "sleep", "900")
         check("設定で枠の線の色を替えると、題名の色の印も、同じ色になる",

@@ -104,8 +104,9 @@ REPORT_TAB = Path.home() / ".claude/hooks/report-tab.py"
 
 FIRST = (
     common.FIRST_HEAD + " {no} 番({title})だけを進める担当。メインのセッションが開いた。"
-    "進め方は、" + common.DOC + " の 3 章のとおり(最初に読む)。"
-    "(1) 読む: " + common.DOC + "、docs/00_前提/タスクボード.md の {no} 番のカード、"
+    "進め方は、" + common.CMD + "/pane.py guide が出す文のとおり(最初に実行して読む。" + common.DOC + " のうち、"
+    "担当のペインに要る章だけが出る。全体は、開かない)。"
+    "(1) 読む: その出力、docs/00_前提/タスクボード.md の {no} 番のカード、"
     "docs/00_前提/タスクボード_経緯.md の {no} 番の節(あれば)。"
     "(2) やること: まず導入を出す。利用者は、この件を初めて見る前提で、何の件か(だれが、何を、なぜ頼んできたか)、"
     "利用者の役割と期限、いまどこまで進んでいるか、このペインがこれから何をしてどこで止まるかを伝える。"
@@ -128,8 +129,9 @@ FIRST = (
 FIRST_JUDGE = (
     common.FIRST_HEAD + " {no} 番({title})の、次の 1 点だけを判断する担当(判断だけのペイン)。メインのセッションが開いた。"
     "判断する点: {point}。{basis}"
-    "進め方は、" + common.DOC + " の 3 章のとおり(最初に読む。3-7 が、判断だけのペイン)。"
-    "(1) 読む: " + common.DOC + "、docs/00_前提/タスクボード.md の {no} 番のカード、"
+    "進め方は、" + common.CMD + "/pane.py guide judge が出す文のとおり(最初に実行して読む。" + common.DOC + " のうち、"
+    "判断だけのペインに要る章だけが出る。全体は、開かない。3-7 が、判断だけのペイン)。"
+    "(1) 読む: その出力、docs/00_前提/タスクボード.md の {no} 番のカード、"
     "docs/00_前提/タスクボード_経緯.md の {no} 番の節(あれば)、根拠の場所。"
     "(2) やること: 導入と、カードのほかの項目の作業の代わりに、この点だけを判断する。"
     "記録で決まれば、カードを直し(最後の動きは card.py move。項目と「次にやること」は Edit)、"
@@ -351,22 +353,51 @@ def pane_name(no, title):
     return "カード%s%s%s" % (no, tag, body)
 
 
-def claude_cmd(name, prompt, model=None, effort=None):
-    """担当のペインで実行する claude のコマンド。モデルと effort は、指定があるときだけ付ける。"""
+def claude_cmd(name, prompt, model=None, effort=None, args=None):
+    """担当のペインで実行する claude のコマンド。モデルと effort は、指定があるときだけ付ける。
+
+    args は、担当のペインの起動だけに足す引数(設定の pane_args)。題名と最初の指示より前に置く
+    (いくつでも値を取る引数が、最初の指示を値として読まないように)。
+    """
     cmd = ["claude"]
     if model:
         cmd += ["--model", model]
     if effort:
         cmd += ["--effort", effort]
-    return cmd + ["-n", name] + ([prompt] if prompt else [])
+    return cmd + list(args or []) + ["-n", name] + ([prompt] if prompt else [])
+
+
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def pane_launch(cfg):
+    """設定の pane_args(担当のペインの起動だけに足す引数)と、pane_env(同じく、環境変数)。(引数, 「名前=値」の並び, 使わなかった理由)。
+
+    ペインで使わない MCP やスキルを、その起動だけ読み込まないために使う(利用者の設定は変えない)。形が違う値は、
+    一部だけを使わずに、その設定の全体を使わない(半分だけ効いた起動にしないため)。
+    """
+    args, env, bad = cfg.get("pane_args"), cfg.get("pane_env"), []
+    if args is None:
+        args = []
+    elif not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        bad.append("設定の pane_args は、文字の並び(例: [\"--disallowedTools\", \"mcp__名前\"])で書く。使わなかった")
+        args = []
+    if env is None:
+        env = {}
+    elif (not isinstance(env, dict) or not all(isinstance(v, str) and ENV_NAME.match(k) for k, v in env.items())
+          or any(k in ("BOARD_CARD", "BOARD_ROOT", "BOARD_ROLE") for k in env)):
+        bad.append("設定の pane_env は、名前と文字の値の組(例: {\"NAME\": \"false\"})で書く(BOARD_CARD などは、替えられない)。使わなかった")
+        env = {}
+    return args, ["%s=%s" % kv for kv in env.items()], bad
 
 
 # 依頼のペイン(pane.py open --request)の最初の指示。書き出しは、FIRST と同じ(hook が、利用者の発言と見分ける)
 FIRST_REQUEST = (
     common.FIRST_HEAD + " {no} 番({title})だけを進める担当(依頼のペイン)。メインのセッションが開いた。"
     "このカードは、ほかのプロジェクトからの依頼。依頼のファイル: {request}。"
-    "進め方は、" + common.DOC + " の 3 章のとおり(最初に読む。3-8 が、依頼のペイン)。"
-    "(1) 読む: " + common.DOC + "、docs/00_前提/タスクボード.md の {no} 番のカード。"
+    "進め方は、" + common.CMD + "/pane.py guide request が出す文のとおり(最初に実行して読む。" + common.DOC + " のうち、"
+    "依頼のペインに要る章だけが出る。全体は、開かない。3-8 が、依頼のペイン)。"
+    "(1) 読む: その出力、docs/00_前提/タスクボード.md の {no} 番のカード。"
     "依頼のファイルは、追加の指示にある読み方で読む(読み方が決まっているプロジェクトでは、道具で直接開かない)。"
     "(2) やること: 導入は、作らない。依頼を読み、プロジェクトの、依頼を受けたときの手順で進める"
     "(問題と本来の姿の理解を、自分の言葉で書いて、依頼元に確かめる所からはじめる)。"
@@ -397,6 +428,35 @@ def first_prompt(no, title, note="", extra=None, judge=None, basis=None, request
     if extra and str(extra).strip():
         text += " " + str(extra).strip()
     return text + (" 追加の指示: " + note.strip() if note.strip() else "")
+
+
+GUIDE_CHAPTERS = ("1", "3", "4", "5")          # 担当のペインに要る章(役割、担当のペイン、どのセッションでも、決まりを直すのは、だれか)
+GUIDE_ONLY = {"judge": "3-7", "request": "3-8"}  # その開き方のペインだけに要る節
+
+
+def guide_text(kind=None, doc=None):
+    """進め方の文書(pane.md)のうち、担当のペインに要る章だけ。kind は、judge(判断だけのペイン)、request(依頼のペイン)。
+
+    メインと連絡係の章(2、6、7、8 章)と、ほかの開き方の節は、出さない。担当のペインが、最初に全体を読んで、
+    コンテキストを使うのを減らすため。文書は 1 つのまま(章を、ここで選ぶ)。
+    """
+    text = Path(doc or common.SCRIPTS.parent / "pane.md").read_text(encoding="utf-8")
+    parts = re.split(r"(?m)^(?=## )", text)
+    out = [parts[0].rstrip()]
+    for part in parts[1:]:
+        m = re.match(r"## (\d+)\.", part)
+        if not m or m.group(1) not in GUIDE_CHAPTERS:
+            continue
+        subs = re.split(r"(?m)^(?=### )", part)
+        keep = [subs[0]]
+        for sub in subs[1:]:
+            n = re.match(r"### (\d+-\d+)\.", sub)
+            if n and n.group(1) in GUIDE_ONLY.values() and GUIDE_ONLY.get(kind or "") != n.group(1):
+                continue
+            keep.append(sub)
+        out.append("".join(keep).rstrip())
+    out.append("(ここまでが、担当のペインに要る章。出していない章は、メインと連絡係の決まりと、ほかの開き方のペインの節。全体は %s)" % common.DOC)
+    return "\n\n".join(out) + "\n"
 
 
 def split(name, run, place):
@@ -460,8 +520,11 @@ def open_pane(no, note, place, command=None, model=None, effort=None, judge=None
     cfg = common.config()
     model, effort = model or cfg.get("model"), effort or cfg.get("effort")
     name = pane_name(no, title)
-    run = command or claude_cmd(name, first_prompt(no, title, note, judge=judge, basis=basis, request=request), model, effort)
-    full = ["env", "BOARD_CARD=%s" % no, "BOARD_ROOT=%s" % ROOT] + run
+    more, envs, bad = pane_launch(cfg)
+    for b in bad:
+        print(b)
+    run = command or claude_cmd(name, first_prompt(no, title, note, judge=judge, basis=basis, request=request), model, effort, more)
+    full = ["env"] + envs + ["BOARD_CARD=%s" % no, "BOARD_ROOT=%s" % ROOT] + run
     pane = where = None
     if not place and layout.on(cfg):   # 決まった並びの、下の段の空きの区画に開く
         v = layout.ensure(print)
@@ -481,6 +544,8 @@ def open_pane(no, note, place, command=None, model=None, effort=None, judge=None
     tmux("set-option", "-p", "-t", pane, "@board_card", no)
     tmux("set-option", "-p", "-t", pane, "@board_root", str(ROOT))  # 別のプロジェクトの、同じ番号のカードと見分ける
     how = "" if command else "。モデル: %s、effort: %s" % (model or "指定なし", effort or "指定なし")
+    if not command and (more or envs):
+        how += "、設定で足した引数 %d 個・環境変数 %d 個" % (len(more), len(envs))
     print("カード %s 番のペインを開いた: %s(場所: %s)。題名: %s%s" % (no, pane, where, name, how))
     print("閉じるとき: %s/pane.py close %s" % (common.CMD, no))
     if request:
@@ -963,6 +1028,8 @@ def main():
     ib = sub.add_parser("inbox", help="自分あての未読の知らせを出す")
     ib.add_argument("--peek", action="store_true", help="読んだことにしない")
     sub.add_parser("layout", help="メインのウィンドウを、決まった並びにする")
+    gd = sub.add_parser("guide", help="進め方の文書(pane.md)のうち、担当のペインに要る章だけを出す")
+    gd.add_argument("kind", nargs="?", choices=["judge", "request"], help="判断だけのペイン、依頼のペインの節も出す")
     lz = sub.add_parser("liaison", help="連絡係のペインを開く・閉じる")
     lz.add_argument("what", choices=["open", "close"])
     lz.add_argument("--model", default=None)
@@ -975,6 +1042,9 @@ def main():
         return inbox(a.peek)
     if a.cmd == "layout":
         return layout_cmd()
+    if a.cmd == "guide":
+        sys.stdout.write(guide_text(a.kind))
+        return 0
     if a.cmd == "liaison":
         return liaison_open(a.command, a.model, a.effort) if a.what == "open" else liaison_close()
     if a.cmd == "open":

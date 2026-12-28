@@ -207,6 +207,13 @@ for name, reply in [("「戻り次第」", "案はできていて、いまは別
 tr = transcript("x", plain, tools=["ls"])
 check("待ちも候補も書いていない返事は、控える",
       hg.NO_NEXT in hg.reply_findings({"session_id": sid, "transcript_path": tr, "last_assistant_message": plain}))
+for name, reply, want in [("🟦 の行だけ", "🟦 HTML を見てください: 99_試し カード36 案\n" + plain, True),
+                          ("🟧 の行だけ", "🟧 見てください: 見本のウィンドウ\n" + plain, True),
+                          ("🟩 の行", "🟩 HTML なし(この返事だけ読めば足ります)\n" + plain, True),
+                          ("🟦 の行と、質問", "🟦 HTML を見てください: 99_試し カード36 案\n1. この案でよいですか", False)]:
+    tr = transcript("x", reply, tools=["ls"])
+    got = hg.reply_findings({"session_id": sid, "transcript_path": tr, "last_assistant_message": reply})
+    check("1 行目の印(「…を見てください」)は、質問・お願いと数えない: " + name, (hg.NO_NEXT in got) == want)
 asked = "確かめました。次の候補はカード 36 番の項目 15 です。どうしますか。"
 tr = transcript("おくった", asked, tools=["ls"])
 check("「送った」回に Backlog との見比べを実行していなければ、控える",
@@ -686,7 +693,16 @@ x = subprocess.run([sys.executable, "-c", "import sys, pane; sys.exit(pane.show(
 check("pane.py show: 担当のペインでは、ファイルに番号を入れてから開く", x.returncode == 0 and "<title>99_試し カード36 返信案</title>" in hp.read_text(encoding="utf-8")
       and "カード36【運用】バックアップ" in hp.read_text(encoding="utf-8"))
 check("pane.py show: 開いた、その時に、ターミナルの報告の書き方(1 行と、答えてほしい点だけ。繰り返さない)を渡す",
-      pn.SHOW_RULE in x.stdout and "「HTML を見てほしい」の 1 行" in pn.SHOW_RULE and "繰り返さない" in pn.SHOW_RULE)
+      pn.SHOW_RULE in x.stdout and "返事の 1 行目" in pn.SHOW_RULE and "繰り返さない" in pn.SHOW_RULE)
+check("pane.py show: 開いたあとに、返事の 1 行目に書く行を、タブの名前(番号を入れたあとの題名)で出す",
+      x.stdout.endswith("この回の返事の 1 行目(このまま書く):\n🟦 HTML を見てください: 99_試し カード36 返信案\n"))
+check("pane.py show: 開けなかったときは、1 行目に書く行を出さない",
+      "🟦" not in subprocess.run([sys.executable, "-c", "import sys, pane; sys.exit(pane.show(sys.argv[1], ['false']))", str(hp)],
+                                 env=dict(os.environ, BOARD_CARD="36", PYTHONPATH=str(SCRIPTS)), capture_output=True, text=True).stdout)
+check("pane.py show: 題名のない HTML は、ファイルの名前を 1 行目に出す。題名の中の改行と文字参照は、ならす",
+      pn.first_line(d / "ない.html") == "🟦 HTML を見てください: ない.html"
+      and (d / "題.html").write_text("<html><head><TITLE>\n A &amp; B\n</TITLE></head></html>", encoding="utf-8")
+      and pn.first_line(d / "題.html", "図を直した") == "🟦 HTML を見てください: A & B(直した所: 図を直した)")
 # ---- 開き直したページの、更新の行 ----
 up = d / "案.html"
 P1 = ('<!doctype html><html><head><title>99_試し 案</title></head><body><p>前書き</p><h1>案</h1><h2>1. 方針</h2><p>A</p>'
@@ -706,7 +722,7 @@ check("pane.py show: 直した所は、変わった所の手前の見出しで�
       and re.search(r'<h2 id="board-changed-\d+" data-board-changed="1" class="k">3\. 日程</h2>', t2) is not None
       and "1. 方針</a>" not in t2 and "ページの先頭" not in t2 and t2.count("data-board-changed") == 1)
 check("pane.py show: 見つけた直した所を、ペインにも出す(報告に書けるように)",
-      "先頭に更新の行を入れた" in m2 and "直した所: 「2. 構成図」、「3. 日程」" in m2 and "「HTML を見てほしい」の 1 行に、直した所を 1 句で添える" in m2)
+      "先頭に更新の行を入れた" in m2 and "直した所: 「2. 構成図」、「3. 日程」" in m2 and "返事の 1 行目(🟦 の行)の末尾に、直した所を 1 句で添える" in m2)
 t2b, m2b = pn.restamp(up, t2, "36", LB, now="12/25 14:50")
 check("pane.py show: そのまま開き直すと、前の更新の行のまま(増えない。時刻も変わらない)", t2b == t2 and "前に開いたときと同じ" in m2b)
 t3, m3 = pn.restamp(up, t2.replace("<p>A</p>", "<p>B</p>"), "36", LB, now="12/25 15:00")
@@ -735,10 +751,13 @@ x2 = run_show("日程を直した")
 check("pane.py show: 担当のペインが、同じファイルを直して開き直すと、ファイルに更新の行が入る(1 回目は入らない)",
       x1.returncode == 0 and "更新" not in x1.stdout and x2.returncode == 0 and "先頭に更新の行を入れた" in x2.stdout
       and "data-board-update" in hp2.read_text(encoding="utf-8") and "日程を直した</p>" in hp2.read_text(encoding="utf-8"))
+check("pane.py show: --changed の 1 句は、1 行目に書く行の末尾にも入る",
+      x1.stdout.endswith("🟦 HTML を見てください: 99_試し カード36 案\n") and x2.stdout.endswith("🟦 HTML を見てください: 99_試し カード36 案(直した所: 日程を直した)\n"))
 x3 = subprocess.run([sys.executable, "-c", "import sys, pane; sys.exit(pane.show(sys.argv[1], ['true']))", str(hp2)],
                     env={k: v for k, v in dict(os.environ, PYTHONPATH=str(SCRIPTS)).items() if k != "BOARD_CARD"}, capture_output=True, text=True)
-check("pane.py show: 担当のペインでないセッションでは、ファイルを書き換えない(いままでどおり)",
-      x3.returncode == 0 and x3.stdout == "" and hp2.read_text(encoding="utf-8").count("data-board-update") == 1)
+check("pane.py show: 担当のペインでないセッションでは、ファイルを書き換えない(出すのは、1 行目に書く行だけ)",
+      x3.returncode == 0 and x3.stdout == "この回の返事の 1 行目(このまま書く):\n" + pn.first_line(hp2) + "\n"
+      and hp2.read_text(encoding="utf-8").count("data-board-update") == 1)
 ap = subprocess.run([sys.executable, str(SCRIPTS / "pane.py"), "show", "--help"], capture_output=True, text=True)
 check("pane.py show: --changed で、更新の行に添える 1 句を渡せる", "--changed" in ap.stdout)
 
@@ -1786,6 +1805,9 @@ check("判断だけ: 返事に「閉じてよい」があれば、返事の要�
       and "カード 36 番の判断だけのペインが、「閉じてよい」と報告した(判断する点: 項目 2 を済みにしてよいか)。ペインの報告: 項目 2 を済みにしました。" in box.peek("main")[0]["text"])
 check("判断だけ: 同じペインからは、1 回だけ入れる。ふつうのペインの「閉じてよい」は、入れない",
       not hg.judge_done("36", "このペインは閉じてよい。") and not hg.judge_done("54", "このペインは閉じてよい。") and len(box.peek("main")) == 1)
+check("判断だけ: 最後の行の形(🟪、太字、「です」)でも、「閉じてよい」と読む。打ち消しは、いままでどおり読まない",
+      hg.common.CLOSE_LINE == "🟪 **このペインは閉じてよいです**" and hg.JUDGE_SAID.search("済みにしました。\n" + hg.common.CLOSE_LINE)
+      and not hg.JUDGE_SAID.search("🟪 **このペインは閉じてよいかを、確かめます**"))
 _real_cfg = common_mod.config
 try:
     common_mod.config = lambda: {}
@@ -1892,7 +1914,8 @@ check("役割の文: 2 回目からは、短い形(このカードだけ、人�
 check("役割の文: 報告の書き方(質問は数字、選ぶものはア・イ、次の候補は英大文字。HTML を開いた回は、1 行と、答えてほしい点だけ)を、全文にも、短い形にも入れる",
       hg.REPORT_MARKS in o1 and hg.REPORT_HTML in o1 and all(l in o2 for l in hg.REPORT_SHORT.splitlines())   # 出力は JSON(改行は、そのままでは入らない)
       and all(w in s for s in (hg.REPORT_MARKS, hg.REPORT_SHORT) for w in ("数字", "ア・イ", "英大文字", "同じ記号を 2 度使わない"))
-      and all(w in s for s in (hg.REPORT_HTML, hg.REPORT_SHORT) for w in ("「HTML を見てほしい」の 1 行", "答えてほしい点", "繰り返さない")))
+      and all(w in s for s in (hg.REPORT_HTML, hg.REPORT_SHORT) for w in ("🟦 HTML を見てください: ", "🟧 見てください: ", "🟩 HTML なし(この返事だけ読めば足ります)", "答えてほしい点", "繰り返さない"))
+      and "🟪 **このペインは閉じてよいです**" in hg.REPORT_SHORT and "🟪 **このペインは閉じてよいです**" in o1)
 check("役割の文: 短い形の回は、項目が変わっていなければ、件数だけ", "済んでいない項目: 2 件(前に渡したときから変わっていない)" in o2 and "- 1. 案を作る" not in o2)
 write15("09:00 始めた\n  - [ ] 1. 案を作る", "10:00 案を作った\n  - [ ] 1. 案を作る")   # 61 番の「最後の動き」だけ
 o62, o61 = post15("B62", e62), post15("A61", e61)
@@ -1946,7 +1969,8 @@ check("pane.py guide: judge で判断だけのペインの節、request で依�
       "### 3-7." in pn.guide_text("judge") and "### 3-8." not in pn.guide_text("judge")
       and "### 3-8." in pn.guide_text("request") and "### 3-7." not in pn.guide_text("request"))
 check("pane.py guide: 報告の書き方(4 章)は、ふつう・判断だけ・依頼の、どのペインにも出る",
-      all("報告の記号は、書くものごとに分ける" in pn.guide_text(k) and "HTML を開いた回(開き直した回も)のターミナルの報告" in pn.guide_text(k)
+      all("報告の記号は、書くものごとに分ける" in pn.guide_text(k) and "利用者に見せる返事(ターンを終えるときの文)の 1 行目は" in pn.guide_text(k)
+          and "🟦 の回のターミナルの報告" in pn.guide_text(k) and "`🟪 **このペインは閉じてよいです**`" in pn.guide_text(k)
           for k in (None, "judge", "request")))
 x = subprocess.run([sys.executable, str(PANE), "guide", "request"], env=e15, capture_output=True, text=True)
 check("pane.py guide: 命令で出せる", x.returncode == 0 and x.stdout == pn.guide_text("request"))

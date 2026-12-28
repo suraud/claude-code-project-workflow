@@ -130,7 +130,7 @@ FIRST = (
     "1 つ済んだら止まり、済んだことと、このカードの中の次の候補を見せる。"
     "止まる前に、このペインだけが知っていること(調べた結果、決めた理由、次にやること)を、カードと経緯に書く"
     "(このペインは、いつ閉じられてもよいようにする。止まるときに hook が確かめる)。"
-    "進められる項目がなければ、そう報告して止まる(「このペインは閉じてよい」と書く。このペインに戻るように言わない)。"
+    "進められる項目がなければ、そう報告して止まる(返事の最後の行に「" + common.CLOSE_LINE + "」と書く。このペインに戻るように言わない)。"
     "(4) 触らないもの: ほかのカード(気づいたことと、利用者がこのペインで言った、ほかのカードに関わる答え・決定・した事は、"
     "報告に書かずに、" + common.CMD + "/pane.py tell 連絡係 '<カードの番号と中身>' で送る。"
     "連絡係が開いていないと出たら、報告に、「メインへ:」で始まる 1 行で書く)。Chrome は、自分で新しく作ったタブだけを使う。"
@@ -146,7 +146,7 @@ FIRST_JUDGE = (
     "docs/00_前提/タスクボード_経緯.md の {no} 番の節(あれば)、根拠の場所。"
     "(2) やること: 導入と、カードのほかの項目の作業の代わりに、この点だけを判断する。"
     "記録で決まれば、カードを直し(最後の動きは card.py move。項目と「次にやること」は Edit)、"
-    "変えた項目と根拠を数行で報告して、返事の終わりに「このペインは" + common.JUDGE_WORD + "」と書く"
+    "変えた項目と根拠を数行で報告して、返事の最後の行に「" + common.CLOSE_LINE + "」と書く"
     "(この語のある返事は、スクリプトが、メインに届ける。メインが、このペインを閉じる)。"
     "記録で決まらなければ、決めずに、聞く点を、出典の原文と文脈と一緒に利用者に見せて止まる(「" + common.JUDGE_WORD + "」とは書かない)。"
     "利用者がこのペインで発言したら、そのあとは、ふつうの担当のペインとして進める。"
@@ -292,9 +292,9 @@ def restamp(path, text, no, label, said=None, now=None):
         note = update_note(meta["when"], links, meta.get("said"))
         where = "、".join("「%s」" % n for n, _ in links) or "見出しからは、分からない"
         if old != now_text:
-            msg += "\n前に開いたときと中身が違うので、先頭に更新の行を入れた(更新 %s。直した所: %s)。報告の「HTML を見てほしい」の 1 行に、直した所を 1 句で添える" % (meta["when"], where)
+            msg += "\n前に開いたときと中身が違うので、先頭に更新の行を入れた(更新 %s。直した所: %s)。返事の 1 行目(🟦 の行)の末尾に、直した所を 1 句で添える" % (meta["when"], where)
             if not said:
-                msg += "(1 句を添えるときは `pane.py show <ファイル> --changed \"…\"`)"
+                msg += "(`pane.py show <ファイル> --changed \"…\"` で開くと、1 句が入った 1 行目が出る)"
         else:
             msg += "\n中身は、前に開いたときと同じ(更新の行は、前のまま: 更新 %s)" % meta["when"]
     try:
@@ -314,7 +314,7 @@ def opener():
 
 
 # HTML を開いた、その時に渡す、報告の書き方(pane.md の 4 章。hook の役割の文と同じ中身)
-SHOW_RULE = ("この回のターミナルの報告に書くのは、「HTML を見てほしい」の 1 行と、答えてほしい点(HTML と同じ番号で、1 点 1 行)だけ。"
+SHOW_RULE = ("この回のターミナルの報告に書くのは、返事の 1 行目(開いたあとに出る行を、そのまま書く)と、答えてほしい点(HTML と同じ番号で、1 点 1 行)だけ。"
              "HTML に書いた中身を、繰り返さない(次の候補と、仕組みが読む行は、いままでどおり書く)")
 
 
@@ -335,10 +335,28 @@ def show(path, cmd=None, said=None):
         p.write_text(text, encoding="utf-8")
         print(msg)
         print(SHOW_RULE)
-    rc = subprocess.run((cmd or opener()) + [str(p)]).returncode
-    if rc == 0 and no and p.suffix.lower() in (".html", ".htm"):
-        common.tab_add(no, p)   # ペインを閉じるときに、このタブも閉じる(close_pane)
+    # 1 行目に書く行は、この命令が出す(共通の report-tab.py にも同じ行があるので、そちらには出させない)
+    rc = subprocess.run((cmd or opener()) + [str(p)], env=dict(os.environ, REPORT_TAB_FIRST_LINE="0")).returncode
+    if rc == 0 and p.suffix.lower() in (".html", ".htm"):
+        if no:
+            common.tab_add(no, p)   # ペインを閉じるときに、このタブも閉じる(close_pane)
+        print("この回の返事の 1 行目(このまま書く):\n" + first_line(p, said))
     return rc
+
+
+def html_title(path):
+    """HTML の <title>(タブの名前)。なければ、ファイルの名前。"""
+    try:
+        m = re.search(r"<title[^>]*>(.*?)</title>", Path(path).read_text(encoding="utf-8", errors="replace"), re.S | re.I)
+    except OSError:
+        m = None
+    title = re.sub(r"\s+", " ", _html.unescape(m.group(1))).strip() if m else ""
+    return title or Path(path).name
+
+
+def first_line(path, said=None):
+    """HTML を開いた回の、返事の 1 行目(pane.md の 4 章)。said があれば、末尾に、直した所の 1 句を添える。"""
+    return common.MARK_HTML + html_title(path) + ("(直した所: %s)" % said if said else "")
 
 
 def tmux(*args):
@@ -425,7 +443,7 @@ FIRST_REQUEST = (
     "質問と報告のあて先(依頼元か、利用者か)は、追加の指示のとおり。"
     "(3) 止まる所: 人に出す、環境を変える手前では、追加の指示と、プロジェクトの決まりのとおりに止まる。"
     "止まる前に、いまどこまで進んだかを、カードの「最後の動き」に書く(card.py move。返事を書く前にやる。止まるときに hook が確かめる)。"
-    "依頼への対応が全部済んだら、そう報告して止まる(「このペインは閉じてよい」と書く)。"
+    "依頼への対応が全部済んだら、そう報告して止まる(返事の最後の行に「" + common.CLOSE_LINE + "」と書く)。"
     "(4) 触らないもの: ほかのカード、依頼元のプロジェクトのファイル"
     "(気づいたことは、報告に書かずに、" + common.CMD + "/pane.py tell 連絡係 '<カードの番号と中身>' で送る。"
     "連絡係が開いていないと出たら、報告に、「メインへ:」で始まる 1 行で書く)。Chrome は、自分で新しく作ったタブだけを使う。"

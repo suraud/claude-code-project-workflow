@@ -1965,6 +1965,205 @@ check("pane.py: 形が違う設定(文字でない値、使えない名前、BOA
                                          {"pane_env": {"BOARD_CARD": "9"}}, {"pane_env": ["A=1"]})] == [1] * 6
       and pn.pane_launch({"pane_args": "--x", "pane_env": {"A": "1"}})[:2] == ([], ["A=1"]))
 
+print("== 16. 連絡係の「判断が要る件」で、止まっているメインを起こす(poke の時刻の印、wake_main、nudge、起こされた回の文)")
+
+
+class FakeTmux16(FakeTmux):
+    """印を付けた呼び出しを覚える。after に、入力欄に打ったあとの状態(info)を渡すと、打ったあとに切り替わる。"""
+    def __init__(self, after=None, rival=False, **kw):
+        super().__init__(**kw)
+        self.after, self.opts, self.reads, self.rival = after, [], 0, rival
+
+    def __call__(self, *a):
+        if a[0] == "set-option":
+            self.opts.append(a[1:])
+            if a[-2] == box.POKED and not self.rival:   # 付けた印は、読み直すと見える
+                self.info = "\t".join((self.info.split("\t") + [""] * 6)[:5] + [a[-1]])
+            return 0, ""
+        if a[0] == "display-message":
+            self.reads += 1
+        out = super().__call__(*a)
+        if a[0] == "send-keys" and "-l" in a and self.after is not None:
+            self.info = self.after
+        return out
+
+
+f = FakeTmux16()
+ok16 = poke_with(f)
+check("poke: 打つ前に、ペインに時刻の印(@poke_at)を付ける(ほかの道具の poke と、重ならないように)",
+      ok16 == (True, "") and len(f.opts) == 1 and f.opts[0][-2] == box.POKED and float(f.opts[0][-1]) > 0)
+f = FakeTmux16(info="done\t\t1\t0\t1\t%d.00001" % (time.time() - 60), rival=True)
+check("poke: 印を付けたあとに読み直して、ほかの道具の印に替わっていたら、打たない(同時に打たない)",
+      poke_with(f) == (False, box.CLASH) and f.keys == [])
+f = FakeTmux16(info="done\t\t1\t0\t1", after="done\t\t1\t1\t1")
+ok16 = poke_with(f)
+check("poke: 打っているあいだに、利用者がそのペインに来たら、打った分を消して、Enter を送らない(打ち始めと混ざらないように)",
+      ok16 == (False, box.WATCHED) and f.sent is None and f.typed == "" and "Enter" not in f.keys)
+f = FakeTmux16(info="done\t\t1\t1\t1", after="done\t\t1\t1\t1")
+check("poke: 見ていても打つ宛先(連絡係)では、Enter の前に、見ているかを確かめ直さない", poke_with(f, check_focus=False) == (True, ""))
+gap0 = box.POKE_GAP
+box.POKE_GAP = 0.3
+
+
+class Settle(FakeTmux16):
+    """1 回目に読んだときは、打ったばかりの印がある。待ったあと(2 回目から)は、then の状態になる。"""
+    def __init__(self, then):
+        super().__init__(info="done\t\t1\t0\t1\t%f" % time.time())
+        self.then = then
+
+    def __call__(self, *a):
+        out = super().__call__(*a)
+        if a[0] == "display-message":
+            self.info = self.then
+        return out
+
+
+f = Settle("working\t\t1\t0\t1\t")
+t16 = time.time()
+ok16 = poke_with(f)
+check("poke: 時刻の印が新しいペイン(だれかが打ったばかり)は、少し待ってから読み直す。起こされた回が始まっていれば、打たない(続けて 2 回起こさない)",
+      ok16[0] is False and "作業中" in ok16[1] and f.keys == [] and time.time() - t16 >= 0.2 and f.reads == 2)
+f = Settle("done\t\t1\t0\t1\t")
+check("poke: 待ったあとも止まっていれば、起こす(印があるだけでは、断らない)", poke_with(f) == (True, "") and f.sent == box.WAKE)
+f = FakeTmux16(info="done\t\t1\t0\t1\t%d" % (time.time() - 60))
+t16 = time.time()
+check("poke: 時刻の印が古いペインでは、待たない", poke_with(f) == (True, "") and time.time() - t16 < 0.2)
+box.POKE_GAP = gap0
+
+os.environ["HOOK_GATE_MAIN"] = ""
+check("wake_main: メインのペインが見つからなければ、起こせない(件は箱に残り、次の発言で渡る)", box.wake_main() == (False, "メインのペインが見つからない"))
+os.environ["HOOK_GATE_MAIN"] = "%17"
+box.tmux = f = FakeTmux16()
+w16 = box.poke.__defaults__
+box.poke.__defaults__ = (True, 0)
+try:
+    ok16 = box.wake_main()
+finally:
+    box.poke.__defaults__ = w16
+    box.tmux = real_tmux
+check("wake_main: 止まっているメインに、決まった 1 行だけを入れて起こす(件の本文は、入力欄に送らない)", ok16 == (True, "") and f.sent == box.WAKE)
+os.environ.pop("HOOK_GATE_MAIN")
+root16 = str(common_mod.ROOT)
+rows16 = ["\t%1\t0\t" + root16, "/ほかのプロジェクト\t%2\t0\t/ほかのプロジェクト", root16 + "\t%3\t1\t" + root16,
+          root16 + "\t%6\t0\t/ほかのプロジェクト", root16 + "\t%4\t0\t" + os.path.join(root16, "docs")]
+box.tmux = lambda *a: (0, "\n".join(rows16)) if a[0] == "list-panes" else (0, "")
+got16 = box.main_pane()
+box.tmux = lambda *a: (0, "\n".join(rows16[:4]))
+none16 = box.main_pane()
+box.tmux = real_tmux
+check("main_pane: 印が、このプロジェクトのフォルダのペインを、メインと読む(印のないペイン、ほかのプロジェクト、終わったペイン、"
+      "いまの作業フォルダがプロジェクトの外のペインは、読まない)", got16 == "%4" and none16 is None)
+calls16 = []
+
+
+def fake16(*a):
+    calls16.append(a)
+    return (0, "%s\t%%4\t0\t%s" % (root16, root16)) if a[0] == "list-panes" else (0, "")
+
+
+box.tmux = fake16
+old_pane = os.environ.get("TMUX_PANE")
+os.environ["TMUX_PANE"] = "%5"
+box.mark_main()
+sets16 = [a for a in calls16 if a[0] == "set-option"]
+calls16.clear()
+os.environ["TMUX_PANE"] = "%4"
+box.mark_main()
+same16 = [a for a in calls16 if a[0] == "set-option"]
+calls16.clear()
+box.set_turn("done", main=True)
+box.set_turn("done")
+turn16 = [a for a in calls16 if a[0] == "set-option"]
+if old_pane is None:
+    os.environ.pop("TMUX_PANE")
+else:
+    os.environ["TMUX_PANE"] = old_pane
+box.tmux = real_tmux
+check("mark_main: メインのペインに印を付け、同じプロジェクトの、前のメインの印を外す。もう付いていれば、何もしない",
+      sets16 == [("set-option", "-p", "-u", "-t", "%4", box.MAIN_MARK), ("set-option", "-p", "-t", "%5", box.MAIN_MARK, root16)] and same16 == [])
+check("set_turn: メインにも、作業中・止まっているの印を付ける(main=True のときだけ。ほかのセッションには、付けない)",
+      turn16 == [("set-option", "-p", "-t", "%4", "@board_turn", "done")])
+
+lenv16 = dict(tellenv, BOARD_ROLE="liaison")
+n16 = len(box.peek("main"))
+x = tell(dict(lenv16, HOOK_GATE_MAIN=""), "メイン", "--ask", "75 番の文面を、相手に出してよいか")
+y = tell(dict(lenv16, HOOK_GATE_MAIN="%17"), "メイン", "--ask", "76 番の作業を、やり直すか")
+z = tell(dict(lenv16, HOOK_GATE_MAIN="%17"), "メイン", "77 番のカードに書いた")
+check("tell --ask: メインのペインが見つからなければ、いままでどおり(次に利用者と話す回に読む)",
+      x.returncode == 0 and "次に利用者と話す回に読む" in x.stdout and "見つからない" in x.stdout)
+check("tell --ask: メインを起こせなかったときは、起こせるようになったら見張りが起こす、と出す(件は、箱に入っている)",
+      y.returncode == 0 and "メインは、起こさなかった" in y.stdout and "裏の見張りが起こす" in y.stdout and len(box.peek("main")) == n16 + 3)
+check("tell: --ask でない知らせ(連絡係がやったこと)では、メインを起こさない", z.returncode == 0 and "次に利用者と話す回に読む" in z.stdout and "起こ" not in z.stdout)
+check("nudge_start: 試しのときは、見張りを始めない", box.nudge_start() is False)
+
+
+def nudge_with(pokes, asks_left, inputs=None, pane="%17", **kw):
+    """見張りを、にせものの部品で回す。pokes: poke が順に返す値。asks_left: 何回目の poke のあとに、未読がなくなるか(None は、残り続ける)。
+    (終わった理由, poke を呼んだ回数, 回った回数)。"""
+    st = {"poke": 0, "ok": 0, "loop": 0}
+    keep = (box.poke, box.asks, box.main_pane, box.input_text)
+
+    def fake_poke(p, **_k):
+        r = pokes[min(st["poke"], len(pokes) - 1)]
+        st["poke"] += 1
+        st["ok"] += 1 if r[0] else 0
+        return r
+
+    def fake_sleep(_s):
+        st["loop"] += 1
+        if st["loop"] > 50:
+            raise RuntimeError("見張りが終わらない")
+
+    box.poke = fake_poke
+    box.asks = lambda: [] if asks_left is not None and st["ok"] >= asks_left else [{"kind": "ask"}]
+    box.main_pane = lambda: pane
+    box.input_text = lambda _p: (inputs[min(st["loop"], len(inputs) - 1)] if inputs else "")
+    try:
+        why = box.nudge(sleep=fake_sleep, **kw)
+    except RuntimeError as e:
+        why = str(e)
+    finally:
+        box.poke, box.asks, box.main_pane, box.input_text = keep
+    return why, st["poke"], st["loop"]
+
+
+check("nudge: 未読がなければ、何も打たずに終わる", nudge_with([(True, "")], 0) == ("未読がなくなった", 0, 0))
+check("nudge: 起こせないあいだ(利用者が見ている、作業中)は、間隔をおいて確かめ直し、起こせたら、未読がなくなって終わる",
+      nudge_with([(False, box.WATCHED), (False, "作業中か、止まっているかが分からない"), (False, box.WATCHED), (True, "")], 1) == ("未読がなくなった", 4, 4))
+why16, n_poke, n_loop = nudge_with([(False, box.DRAFT)], None, inputs=["書きかけ"] * 6 + ["別の書きかけ"] * 3 + ["別の書きかけ2"], limit=3600)
+check("nudge: 書きかけで起こせなかったあとは、入力欄が変わるまで、打ち直さない(書きかけに、何度も打って消さない)",
+      why16 == "見張りが終わらない" and n_poke == 3)
+dw = box.DRAFT_WAIT
+box.DRAFT_WAIT = 0
+why16, n_poke, n_loop = nudge_with([(False, box.DRAFT), (False, box.DRAFT), (True, "")], 1, inputs=["書きかけ"])
+box.DRAFT_WAIT = dw
+check("nudge: 入力欄が変わらなくても、決まった時間が過ぎたら、打ち直す", (why16, n_poke) == ("未読がなくなった", 3))
+check("nudge: 起こしても読まれないときは、決まった回数で終わる(起こし続けない)",
+      nudge_with([(True, "")], None)[:2] == ("%d 回起こしたが、読まれなかった" % box.NUDGE_POKES, box.NUDGE_POKES))
+check("nudge: メインのペインがなくなったら、終わる", nudge_with([(True, "")], None, pane=None)[:2] == ("メインのペインがなくなった", 0))
+check("nudge: 上限の時間が過ぎたら、終わる(件は箱に残る)", nudge_with([(False, box.WATCHED)], None, limit=0)[:2] == ("上限の時間が過ぎた", 0))
+box.DIR.mkdir(parents=True, exist_ok=True)
+with open(box.DIR / "nudge.lock", "a") as lf16:
+    fcntl.flock(lf16, fcntl.LOCK_EX)
+    held16 = nudge_with([(True, "")], None)
+check("nudge: もう別の見張りが動いていれば、あとから始めたほうは、何も打たずに終わる(見張りは、1 プロジェクトに 1 つ)",
+      held16[:2] == ("もう、別の見張りが動いている", 0))
+
+m16 = dict(tenv, CLAUDE_CODE_SESSION_ID="M16")
+subprocess.run([sys.executable, str(HOOK), "main", "on"], env=m16, capture_output=True, text=True)
+l16 = dict(tenv, BOARD_ROLE="liaison", HOOK_GATE_LIAISON="%99", HOOK_GATE_MAIN="")
+run("prompt", {"session_id": "M16", "prompt": "こんにちは"}, env=m16)   # 前の試しの未読を、読んだことにする
+tell(l16, "メイン", "--ask", "78 番の文面を、相手に出してよいか")
+rc, out = run("prompt", {"session_id": "M16", "prompt": box.WAKE}, env=m16)
+check("hook: 起こされた回のメインに、判断が要る件と、その回の動き方を渡す(いつもと同じ範囲、控えで利用者の言葉を確かめる、返事は 1〜3 行、答えのない質問をもう一度)",
+      "78 番の文面" in out and "連絡で始まった" in out and "いつもと同じ" in out and "pane-log" in out and "1〜3 行" in out and "もう一度書く" in out)
+tell(l16, "メイン", "--ask", "79 番の作業を、やり直すか")
+rc, out = run("prompt", {"session_id": "M16", "prompt": "こんにちは"}, env=m16)
+check("hook: 利用者の発言で始まった回には、起こされた回の動き方を渡さない(件は、いままでどおり渡す)", "79 番の作業" in out and "連絡で始まった" not in out)
+tell(l16, "メイン", "80 番のカードに書いた")
+rc, out = run("prompt", {"session_id": "M16", "prompt": box.WAKE}, env=m16)
+check("hook: 連絡で始まった回でも、判断が要る件がなければ、起こされた回の動き方を渡さない", "80 番のカードに書いた" in out and "連絡で始まった" not in out)
+
 print("== 決まった並び(layout.py、dummy.py)")
 import layout as lay  # noqa: E402
 import dummy as dm  # noqa: E402

@@ -64,7 +64,13 @@
         --fyi を付ける(ペインを起こさない。次に動くときに、hook が渡す)。付けなければ、止まっているペインを起こす
         (利用者がそのペインを見ているとき、入力欄に書きかけがあるときは、起こさない。次の発言のときに、hook が渡す)
       - 連絡係は、やったことを、メインに 1 行で残す。判断が要る件は、処理せずに --ask でメインに残す(連絡係が別のタブにあるときは、タブに印が出る)
+      - --ask の件が届いたら、止まっているメインを、決まった 1 行で起こす(メインが作業中、利用者がメインを見ている、
+        書きかけがある、選ぶ画面が出ているときは、起こさない)。起こせなかったときは、裏の見張り(pane.py nudge)が、
+        起こせるようになるまで確かめる。--ask でない知らせでは、メインを起こさない(次に利用者と話す回に、hook が渡す)
       - 入力欄に入れるのは、決まった 1 行だけ。知らせの本文は、入力欄に送らない(しくみは box.py の先頭)
+  pane.py nudge
+      - 裏の見張り。tell が、切り離して始める(手では、実行しない)。メインあての --ask の未読が残っているあいだ、
+        決まった間隔で、メインを起こせるかを確かめる。未読がなくなる、メインのペインがなくなる、上限の時間が過ぎる、で終わる
   pane.py inbox [--peek]
       - 自分あての未読の知らせを出して、読んだことにする(--peek は、読んだことにしない)。連絡係が使う。
         担当のペインとメインには hook が渡すので、ふつうは使わない
@@ -683,7 +689,17 @@ def _deliver(to, kind):
         return "連絡係が読む" if ok else "連絡係を起こせなかった(%s)。箱には入っている" % why
     if to == box.MAIN:
         shown = box.mark_tab()
-        return "メインが、次に利用者と話す回に読む" + ("(連絡係のタブに、印を出した)" if kind == box.ASK and shown else "")
+        if kind != box.ASK:
+            return "メインが、次に利用者と話す回に読む"
+        tab = "(連絡係のタブに、印を出した)" if shown else ""
+        ok, why = box.wake_main()
+        if ok:
+            return "メインを起こした" + tab
+        if not box.main_pane():
+            return "メインが、次に利用者と話す回に読む(%s)" % why + tab
+        box.nudge_start()
+        return ("メインは、起こさなかった(%s)。起こせるようになったら、裏の見張りが起こす。"
+                "それまでに利用者がメインで話せば、その回に渡る" % why + tab)
     if kind == box.FYI:
         return "カード %s 番のペインが、次に動くときに届く(起こさない)" % to
     ok, why = box.poke(box.card_pane(to) or "")
@@ -1052,6 +1068,7 @@ def main():
     tl.add_argument("text")
     tl.add_argument("--fyi", action="store_true", help="ペインが何もしなくてよい知らせ(起こさない)")
     tl.add_argument("--ask", action="store_true", help="判断が要る件(メインあて。処理せずに残す)")
+    sub.add_parser("nudge", help="裏の見張り(tell が始める。手では、実行しない)")
     ib = sub.add_parser("inbox", help="自分あての未読の知らせを出す")
     ib.add_argument("--peek", action="store_true", help="読んだことにしない")
     sub.add_parser("layout", help="メインのウィンドウを、決まった並びにする")
@@ -1065,6 +1082,9 @@ def main():
     a = ap.parse_args()
     if a.cmd == "tell":
         return tell(a.to, a.text, a.fyi, a.ask)
+    if a.cmd == "nudge":
+        box.nudge()
+        return 0
     if a.cmd == "inbox":
         return inbox(a.peek)
     if a.cmd == "layout":

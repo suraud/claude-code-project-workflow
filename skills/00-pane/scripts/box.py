@@ -6,12 +6,17 @@
     止まるときに未読が残っていれば、hook が続けさせる
   - 担当のペインとメインには、hook が渡す(発言のとき。担当のペインは、道具のあとも)。入力欄には触らない
   - 担当のペインが動く必要がある知らせ(種類 act)だけは、止まっているペインを、決まった 1 行で起こす(poke)。
-    本文は、その回の発言の hook が渡す。メインは、起こさない(利用者と話しているため)
+    本文は、その回の発言の hook が渡す
+  - メインは、連絡係が残した「判断が要る件」(種類 ask)が届いたときだけ、同じ 1 行で起こす(wake_main)。
+    届いたときに起こせなければ、裏の見張り(nudge)が、起こせるようになるまで確かめる。ほかの知らせでは、起こさない
 
 入力欄に文字を入れる前に確かめること(poke): ペインが止まっている、利用者がそのペインを見ていない、入力欄がある。
 入力欄が空かどうかは、画面からは見分けにくい(薄い字の案内が出る)ので、決まった 1 行を打ってから読み直し、
 入力欄がその 1 行だけなら Enter を送る。違えば(書きかけがあった)、打った分だけを消して、起こさない
-(知らせは箱に残り、次の発言のときに hook が渡す)。
+(知らせは箱に残り、次の発言のときに hook が渡す)。Enter の直前に、利用者が見ていないことを、もう一度確かめる。
+打つ前に、ペインに時刻の印(@poke_at)を付ける。印が新しいペインは、だれかが打ったばかりなので、少し待ってから、
+止まっているかを読み直す。印を付けたあとに読み直して、ほかの印に替わっていたら、打たない(同じ印を使う、ほかの道具の
+poke と、同時に打つ・続けて 2 回起こすのを防ぐ)。
 
 置き場所: プロジェクトの .claude/pane-box/(git に入れない)
   <宛先>.jsonl  宛先ごとの箱(宛先は、liaison、main、カードの番号)
@@ -24,6 +29,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -37,6 +43,14 @@ TEXT_MAX = 1000   # 知らせ 1 件の長さ(字)
 REWAKE = 120      # 連絡係を起こしてから、この秒数が過ぎても未読が残っていたら、もう一度起こす
 STALE = 300       # 連絡係の未読が、この秒数より古ければ、メインに知らせる
 BLOCK_MAX = 3     # 連絡係が止まるときに、続けて差し戻す回数の上限(読まないまま回り続けないように)
+POKED = "@poke_at"       # 入力欄に打とうとした時刻の印(ペインのオプション。値は秒)。ほかの道具の poke も、同じ名前を使う
+POKE_GAP = 5             # 印が、この秒数より新しいペインは、過ぎるまで待ってから、状態を読み直す(起こされた回が始まるのを待つ)
+CLAIM_WAIT = 0.15        # 印を付けてから、読み直すまでの秒数(同時に付けた、ほかの道具の印が見えるのを待つ)
+MAIN_MARK = "@board_main"  # メインのペインの印(値は、プロジェクトのフォルダ)。メインの発言の hook が付ける
+NUDGE_EVERY = 20         # 見張りが、メインを起こせるかを確かめる間隔(秒)
+NUDGE_MAX = 8 * 3600     # 見張りが動く長さの上限(秒)。過ぎたら終わる(件は箱に残り、次のメインの発言で渡る)
+NUDGE_POKES = 2          # 見張りが、メインを起こす回数の上限(起こしても読まれないときに、起こし続けないように)
+DRAFT_WAIT = 300         # 書きかけで起こせなかったあと、入力欄が変わらなければ、この秒数は打ち直さない
 ACT, FYI, ASK, DONE, JUDGE = "act", "fyi", "ask", "done", "judge"
 # act: ペインが動く必要がある / fyi: 何もしなくてよい / ask: 判断が要る件(メインあて) / done: 連絡係がやったこと(メインあて) / judge: 判断だけのペインの知らせ(メインあて。hook が入れる)
 NAMES = {"連絡係": LIAISON, "liaison": LIAISON, "メイン": MAIN, "main": MAIN}
@@ -258,11 +272,12 @@ def card_pane(no):
     return next((p[1] for p in common.card_panes() if p[0] == no and not p[3]), None)
 
 
-def set_turn(state):
+def set_turn(state, main=False):
     """このペインが作業中(working)か、止まっている(done)かを、ペインの印 @board_turn に書く。
-    pane.py が開いたペイン(担当のペイン、連絡係)だけ。poke が、止まっているペインを見分けるのに使う。"""
+    pane.py が開いたペイン(担当のペイン、連絡係)と、メイン(main=True。hook が渡す)だけ。
+    poke が、止まっているペインを見分けるのに使う。"""
     pane = os.environ.get("TMUX_PANE")
-    if pane and (os.environ.get("BOARD_CARD") or common.is_liaison()):
+    if pane and (main or os.environ.get("BOARD_CARD") or common.is_liaison()):
         tmux("set-option", "-p", "-t", pane, "@board_turn", state)
 
 
@@ -293,33 +308,74 @@ def input_text(pane):
     return parse_input(out) if rc == 0 else None
 
 
+WATCHED = "利用者が、そのペインを見ている"
+DRAFT = "入力欄に、書きかけがある"
+CLASH = "ほかの道具が、同時に起こそうとした"
+
+
+def _pane_state(pane):
+    """ペインの印と、見られているか。[@board_turn, @claude_state, pane_active, window_active, session_attached, @poke_at]。
+    読めなければ None。"""
+    rc, out = tmux("display-message", "-p", "-t", pane,
+                   "#{@board_turn}\t#{@claude_state}\t#{pane_active}\t#{window_active}\t#{session_attached}\t#{%s}" % POKED)
+    return (out.split("\t") + [""] * 6)[:6] if rc == 0 else None
+
+
+def _watched(r):
+    return r[2] == "1" and r[3] == "1" and r[4] not in ("", "0")
+
+
+def _settle(r):
+    """ペインの時刻の印が新しければ(だれかが、打ったばかり)、POKE_GAP 秒が過ぎるまで待つ。(待ったか)。"""
+    try:
+        left = POKE_GAP - (time.time() - float(r[5]))
+    except ValueError:
+        return False
+    if not 0 < left <= POKE_GAP:
+        return False
+    time.sleep(left)
+    return True
+
+
 def poke(pane, check_focus=True, wait=0.5):
     """止まっているペインの入力欄に、決まった 1 行(WAKE)を入れて、起こす。(起こしたか, 起こさなかった理由)。
 
     本文は送らない(その回の発言の hook が、箱の未読を渡す)。2 つのセッションが同時に打たないように、ロックの中でやる。
+    ほかの道具の poke とは、ペインの時刻の印(POKED)で分ける。
     """
     if not re.fullmatch(r"%\d+", str(pane or "")):
         return False, "ペインが見つからない"  # 宛先が空だと、tmux が、いま見ているペインを選ぶ。そこには打たない
     with locked("poke.lock"):
-        rc, out = tmux("display-message", "-p", "-t", pane,
-                       "#{@board_turn}\t#{@claude_state}\t#{pane_active}\t#{window_active}\t#{session_attached}")
-        r = (out.split("\t") + [""] * 5)[:5] if rc == 0 else None
+        r = _pane_state(pane)
+        if r is not None and _settle(r):  # だれかが打ったばかり。起こされた回が始まっていれば、下で「作業中」と読める
+            r = _pane_state(pane)
         if r is None:
             return False, "ペインの状態を読めなかった"
         turn = r[0] or ("done" if r[1] in ("done", "idle") else "")  # idle(待機中)も、止まっている
         if turn != "done":
             return False, "作業中か、止まっているかが分からない"
-        if check_focus and r[2] == "1" and r[3] == "1" and r[4] not in ("", "0"):
-            return False, "利用者が、そのペインを見ている"
+        if check_focus and _watched(r):
+            return False, WATCHED
         if input_text(pane) is None:
             return False, "入力欄がない(選ぶ画面が出ている)"
+        mine = "%d.%05d" % (time.time(), os.getpid() % 100000)   # 時刻と、このプロセスの番号(読み直して、自分の印かを見分ける)
+        tmux("set-option", "-p", "-t", pane, POKED, mine)
+        time.sleep(CLAIM_WAIT if wait else 0)
+        r = _pane_state(pane)
+        if r is None or r[5] not in ("", mine):  # あとから、ほかの道具が印を付けた。打つのは、そちらに任せる
+            return False, CLASH
         tmux("send-keys", "-t", pane, "-l", WAKE)
         time.sleep(wait)
-        if input_text(pane) == WAKE:
-            tmux("send-keys", "-t", pane, "Enter")
-            return True, ""
-        tmux("send-keys", "-t", pane, "-N", str(len(WAKE)), "BSpace")  # 打った分だけを消す(書きかけは残す)
-        return False, "入力欄に、書きかけがある"
+        if input_text(pane) != WAKE:
+            tmux("send-keys", "-t", pane, "-N", str(len(WAKE)), "BSpace")  # 打った分だけを消す(書きかけは残す)
+            return False, DRAFT
+        if check_focus:  # 打っているあいだに、利用者がこのペインに来ていたら、送らない(利用者の打ち始めと混ざらないように)
+            r = _pane_state(pane)
+            if r is None or _watched(r):
+                tmux("send-keys", "-t", pane, "-N", str(len(WAKE)), "BSpace")
+                return False, WATCHED
+        tmux("send-keys", "-t", pane, "Enter")
+        return True, ""
 
 
 def wake_liaison():
@@ -344,6 +400,107 @@ def wake_liaison():
         return True, ""
     # 作業中なら、止まるときに hook が未読を見て続けさせるので、起こさなくてよい
     return (True, "") if why.startswith("作業中") else (False, why)
+
+
+# ---- メインを起こす(連絡係が残した「判断が要る件」が届いたとき) ----
+
+def main_pane():
+    """このプロジェクトのメインのペインの番号(印 MAIN_MARK が、このプロジェクトのフォルダのペイン)。なければ None。
+    いまの作業フォルダが、このプロジェクトの外のペインは、読まない(メインが終わったあとに、ほかのプロジェクトで使われているペインを、
+    起こさないため)。試しのときは、環境変数 HOOK_GATE_MAIN で替える。"""
+    fake = os.environ.get("HOOK_GATE_MAIN")
+    if fake is not None:
+        return fake.strip() or None
+    rc, out = tmux("list-panes", "-a", "-F", "#{%s}\t#{pane_id}\t#{pane_dead}\t#{pane_current_path}" % MAIN_MARK)
+    root = os.path.realpath(str(common.ROOT))
+    for l in out.splitlines() if rc == 0 else []:
+        r = l.split("\t")
+        if len(r) != 4 or not r[0] or r[2] == "1" or os.path.realpath(r[0]) != root:
+            continue
+        cwd = os.path.realpath(r[3]) if r[3] else ""
+        if cwd == root or cwd.startswith(root + os.sep):
+            return r[1]
+    return None
+
+
+def mark_main(on=True):
+    """このペイン(環境変数 TMUX_PANE)に、メインの印を付ける・外す。付けるときは、同じプロジェクトの、ほかのペインの印を外す
+    (メインは 1 つ。あとから付けたほう)。メインの発言の hook が呼ぶ。"""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return
+    if not on:
+        tmux("set-option", "-p", "-u", "-t", pane, MAIN_MARK)
+        return
+    old = main_pane()
+    if old == pane:
+        return
+    if old:
+        tmux("set-option", "-p", "-u", "-t", old, MAIN_MARK)
+    tmux("set-option", "-p", "-t", pane, MAIN_MARK, str(common.ROOT))
+
+
+def asks():
+    """メインあての「判断が要る件」の未読。"""
+    return [r for r in peek(MAIN) if r.get("kind") == ASK]
+
+
+def wake_main():
+    """止まっているメインを、決まった 1 行で起こす。(起こしたか, 起こさなかった理由)。件は、その回の発言の hook が渡す。"""
+    pane = main_pane()
+    if not pane:
+        return False, "メインのペインが見つからない"
+    return poke(pane)
+
+
+def nudge_start():
+    """メインを起こせるようになるまで確かめる見張り(pane.py nudge)を、切り離して始める。(始めたか)。
+    もう動いていれば、あとから始めたほうが、すぐに終わる。試しのときは、始めない。"""
+    if os.environ.get("HOOK_GATE_PANES") is not None:
+        return False
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__).with_name("pane.py")), "nudge"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, cwd=str(common.ROOT), env=dict(os.environ, BOARD_ROOT=str(common.ROOT)))
+        return True
+    except Exception:
+        return False
+
+
+def nudge(every=NUDGE_EVERY, limit=NUDGE_MAX, sleep=time.sleep):
+    """見張り。メインあての「判断が要る件」の未読が残っているあいだ、every 秒おきに、メインを起こせるかを確かめる。
+    終わった理由を返す。
+
+    終わるのは、未読がなくなった(メインが読んだ。利用者がメインで話して渡った場合も)、メインのペインがなくなった、
+    NUDGE_POKES 回起こした、limit 秒が過ぎた、もう別の見張りが動いている、のどれか。
+    書きかけで起こせなかったあとは、入力欄が変わるか、DRAFT_WAIT 秒たつまで、打ち直さない(書きかけに、何度も打って消さない)。
+    """
+    DIR.mkdir(parents=True, exist_ok=True)
+    with open(DIR / "nudge.lock", "a") as f:
+        for i in range(5):  # 終わりかけの見張りと重なったときのために、少し待つ
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if i == 4:
+                    return "もう、別の見張りが動いている"
+                sleep(1)
+        start, pokes, draft = time.time(), 0, None
+        while time.time() - start < limit:
+            if not asks():
+                return "未読がなくなった"
+            pane = main_pane()
+            if not pane:
+                return "メインのペインがなくなった"
+            if pokes >= NUDGE_POKES:
+                return "%d 回起こしたが、読まれなかった" % pokes
+            before = input_text(pane)
+            if not (draft and before == draft[0] and time.time() - draft[1] < DRAFT_WAIT):
+                ok, why = poke(pane)
+                pokes += 1 if ok else 0
+                draft = (before, time.time()) if why == DRAFT else None
+            sleep(every)
+        return "上限の時間が過ぎた"
 
 
 TAB = "連絡係"

@@ -1647,6 +1647,17 @@ check("判断だけ: 根拠の場所がなければ、その句を入れない�
       "根拠の場所: " not in pn.first_prompt("63", "x", judge="済みにしてよいか") and "まず導入を出す" in pn.first_prompt("63", "x", judge="  "))
 hlp = subprocess.run([sys.executable, str(PANE), "open", "--help"], capture_output=True, text=True).stdout
 check("判断だけ: pane.py open に --judge と --basis がある", "--judge" in hlp and "--basis" in hlp)
+fr = pn.first_prompt("11", "【依頼】ペインの並びを直す", "依頼元は 71_依頼元。", request="docs/90_依頼/2026-01-05_x.md")
+check("依頼のペイン: 最初の指示は、いつもの書き出しで始まり、依頼のファイルと 3-8 を言い、導入を作らせない",
+      fr.startswith(common_mod.FIRST_HEAD) and "docs/90_依頼/2026-01-05_x.md" in fr and "3-8" in fr and "導入は、作らない" in fr
+      and "まず導入を出す" not in fr)
+check("依頼のペイン: 添え書き(--note)は、終わりに付く。止まる前に、最後の動きを書かせる",
+      fr.endswith("追加の指示: 依頼元は 71_依頼元。") and "card.py move" in fr)
+check("依頼のペイン: --request がなければ、いままでの指示。--judge と一緒のときは、依頼の指示を先に使う",
+      "まず導入を出す" in pn.first_prompt("11", "x", request="  ") and "依頼のペイン" in pn.first_prompt("11", "x", judge="済みか", request="a.md"))
+check("依頼のペイン: pane.py open に --request がある", "--request" in hlp)
+check("依頼のペイン: --request と --judge を一緒に渡すと、開かない",
+      pn.open_pane("11", "", None, judge="済みか", request="a.md") == 2)
 shutil.rmtree(STATE / "pane-box", ignore_errors=True)
 common_mod.judge_put("36", t=time.time(), point="項目 2 を済みにしてよいか", sent=False)
 check("判断だけ: 控えを書く・読む。控えのないカードは、ふつうのペイン",
@@ -1710,6 +1721,8 @@ mo2 = main_out()
 check("判断だけ(hook): 利用者がそのペインで発言すると、ふつうのペインに戻る(判断だけの文を渡さない)。メインに、そのことが渡る",
       "判断だけのペイン】" not in o2 and "36" not in json.loads((ts / "pane-judge.json").read_text(encoding="utf-8"))
       and "カード 36 番の判断だけのペインで、利用者が発言した" in mo2)
+check("依頼のペイン(hook): メインに、発言のたびに、依頼のカードは確かめずに開いてよい、と渡す",
+      "ほかのプロジェクトからの依頼のカードは、確かめずに開いてよい(pane.md の 2-9)" in mo2)
 check("判断だけ(hook): 設定の judge を選んだプロジェクトでは、メインに、発言のたびに、例外の文を渡す(開く前に確かめる、の文のすぐあと)",
       "どのカードを開くかを利用者に確かめる。ただし、判断だけのペインは、利用者に確かめずに開いてよい" in mo2 and "pane.py open <番号> --judge" in main_out())
 if _cfg_old is None:
@@ -2062,6 +2075,10 @@ else:
         pane_py(env, "open", "1", "--command", "sleep", "900")
         check("設定の main_style で、メインのペインの地の色を替えられる",
               "window-style bg=#101010" in tm("show-options", "-p", "-t", main).replace('"', ""))
+        main, env = fresh({"liaison": False})
+        out = pane_py(env, "open", "1", "--request", "docs/90_依頼/2026-01-05_x.md", "--command", "sleep", "900")
+        check("依頼のペインとして開くと、ペインに、依頼のファイルの印が付く",
+              "1 docs/90_依頼/2026-01-05_x.md" in tm("list-panes", "-a", "-F", "#{@board_card} #{@board_request}"))
         main, env = fresh({"liaison_style": {"border": "#00ff00"}})
         pane_py(env, "liaison", "open", "--command", "sleep", "900")
         check("設定で枠の線の色を替えると、題名の色の印も、同じ色になる",

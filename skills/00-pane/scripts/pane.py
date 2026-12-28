@@ -7,12 +7,16 @@
   pane.py open <番号> [--note '<このカードだけの追加の指示>'] [--right|--below|--window]
                       [--model <モデル>] [--effort <low|medium|high|xhigh|max>]
                       [--judge '<判断する点>' [--basis '<根拠の場所>']]
+                      [--request <依頼のファイル>]
       - カード <番号> の担当のペインを開き、環境変数 BOARD_CARD=<番号> を付けて claude を起動する。フォーカスは動かさない
       - 最初の指示(読むファイル、やること、止まる所、触らないもの)は、このスクリプトが決まった形で渡す。
         やることの最初は、導入(何の件か)。利用者は、その件を初めて見ることがあるため
       - 同じカードのペインがもう開いていたら、開かない
       - --judge があれば、判断だけのペインとして開く(進め方は pane.md の 2-8 と 3-7)。最初の指示が、その 1 点だけを
         判断する形に替わる。ペインが「閉じてよい」と報告すると、hook が、メインの箱に入れる(控えは .claude/pane-judge.json)
+      - --request があれば、依頼のペインとして開く(ほかのプロジェクトからの依頼を、カードにして任せる。進め方は
+        pane.md の 2-9 と 3-8)。最初の指示が、導入の代わりに、依頼のファイルを読んで対応する形に替わる。
+        依頼の読み方と、依頼元とのやり取りのしかたは、開く側が --note で渡す
       - 開いたら、カードを、タスクボードの「対応中」の節へ移す(もとの節の名前は、カードの「戻る先」の行に書く)。
         閉じたら、戻す。利用者が tmux でペインを直接閉じたときは、メインの次の発言のときに、hook が戻す
       - 場所は、メインのウィンドウの決まった並び(layout.py の先頭)の、下の段の、いちばん左の空きの区画。
@@ -357,13 +361,35 @@ def claude_cmd(name, prompt, model=None, effort=None):
     return cmd + ["-n", name] + ([prompt] if prompt else [])
 
 
-def first_prompt(no, title, note="", extra=None, judge=None, basis=None):
+# 依頼のペイン(pane.py open --request)の最初の指示。書き出しは、FIRST と同じ(hook が、利用者の発言と見分ける)
+FIRST_REQUEST = (
+    common.FIRST_HEAD + " {no} 番({title})だけを進める担当(依頼のペイン)。メインのセッションが開いた。"
+    "このカードは、ほかのプロジェクトからの依頼。依頼のファイル: {request}。"
+    "進め方は、" + common.DOC + " の 3 章のとおり(最初に読む。3-8 が、依頼のペイン)。"
+    "(1) 読む: " + common.DOC + "、docs/00_前提/タスクボード.md の {no} 番のカード。"
+    "依頼のファイルは、追加の指示にある読み方で読む(読み方が決まっているプロジェクトでは、道具で直接開かない)。"
+    "(2) やること: 導入は、作らない。依頼を読み、プロジェクトの、依頼を受けたときの手順で進める"
+    "(問題と本来の姿の理解を、自分の言葉で書いて、依頼元に確かめる所からはじめる)。"
+    "質問と報告のあて先(依頼元か、利用者か)は、追加の指示のとおり。"
+    "(3) 止まる所: 人に出す、環境を変える手前では、追加の指示と、プロジェクトの決まりのとおりに止まる。"
+    "止まる前に、いまどこまで進んだかを、カードの「最後の動き」に書く(card.py move。返事を書く前にやる。止まるときに hook が確かめる)。"
+    "依頼への対応が全部済んだら、そう報告して止まる(「このペインは閉じてよい」と書く)。"
+    "(4) 触らないもの: ほかのカード、依頼元のプロジェクトのファイル"
+    "(気づいたことは、報告に書かずに、" + common.CMD + "/pane.py tell 連絡係 '<カードの番号と中身>' で送る。"
+    "連絡係が開いていないと出たら、報告に、「メインへ:」で始まる 1 行で書く)。Chrome は、自分で新しく作ったタブだけを使う。"
+)
+
+
+def first_prompt(no, title, note="", extra=None, judge=None, basis=None, request=None):
     """最初の指示。extra は、プロジェクトの設定の first_note(そのプロジェクトのどのカードにも足す文)。
 
     judge(判断する点)があれば、判断だけのペインの指示にする。basis は、根拠の場所。
+    request(依頼のファイル)があれば、依頼のペインの指示にする(judge より先に見る)。
     """
     extra = common.config().get("first_note") if extra is None else extra
-    if judge and judge.strip():
+    if request and request.strip():
+        text = FIRST_REQUEST.format(no=no, title=title, request=request.strip())
+    elif judge and judge.strip():
         text = FIRST_JUDGE.format(no=no, title=title, point=judge.strip().rstrip("。"),
                                   basis="根拠の場所: %s。" % basis.strip().rstrip("。") if basis and basis.strip() else "")
     else:
@@ -406,9 +432,14 @@ def doing(no, on):
         print("カード %s 番を、「%s」の節%sなかった: %s: %s" % (no, common.DOING, "へ移せ" if on else "から戻せ", type(e).__name__, e))
 
 
-def open_pane(no, note, place, command=None, model=None, effort=None, judge=None, basis=None):
-    """カードのペインを開く。judge(判断する点)があれば、判断だけのペインとして開く(最初の指示が替わり、控えに書く)。"""
+def open_pane(no, note, place, command=None, model=None, effort=None, judge=None, basis=None, request=None):
+    """カードのペインを開く。judge(判断する点)があれば、判断だけのペインとして開く(最初の指示が替わり、控えに書く)。
+    request(依頼のファイル)があれば、依頼のペインとして開く(最初の指示が替わり、ペインに印 @board_request を付ける)。"""
     judge = (judge or "").strip()
+    request = (request or "").strip()
+    if request and judge:
+        print("--request と --judge は、一緒に使えない")
+        return 2
     if not os.environ.get("TMUX"):
         print("tmux の外では開けない")
         return 2
@@ -429,7 +460,7 @@ def open_pane(no, note, place, command=None, model=None, effort=None, judge=None
     cfg = common.config()
     model, effort = model or cfg.get("model"), effort or cfg.get("effort")
     name = pane_name(no, title)
-    run = command or claude_cmd(name, first_prompt(no, title, note, judge=judge, basis=basis), model, effort)
+    run = command or claude_cmd(name, first_prompt(no, title, note, judge=judge, basis=basis, request=request), model, effort)
     full = ["env", "BOARD_CARD=%s" % no, "BOARD_ROOT=%s" % ROOT] + run
     pane = where = None
     if not place and layout.on(cfg):   # 決まった並びの、下の段の空きの区画に開く
@@ -452,6 +483,9 @@ def open_pane(no, note, place, command=None, model=None, effort=None, judge=None
     how = "" if command else "。モデル: %s、effort: %s" % (model or "指定なし", effort or "指定なし")
     print("カード %s 番のペインを開いた: %s(場所: %s)。題名: %s%s" % (no, pane, where, name, how))
     print("閉じるとき: %s/pane.py close %s" % (common.CMD, no))
+    if request:
+        tmux("set-option", "-p", "-t", pane, "@board_request", request)
+        print("依頼のペインとして開いた(依頼: %s)" % request)
     try:   # 判断だけのペインかどうかを、控える(前の控えは、消す)
         if judge:
             common.judge_put(no, t=time.time(), point=judge[:300], sent=False)
@@ -900,6 +934,8 @@ def main():
     op.add_argument("--judge", default=None, metavar="判断する点",
                     help="判断だけのペインとして開く(導入と作業の代わりに、この 1 点だけを判断させる)")
     op.add_argument("--basis", default=None, metavar="根拠の場所", help="--judge のときの、根拠の場所(ファイル、コメントなど)")
+    op.add_argument("--request", default=None, metavar="依頼のファイル",
+                    help="依頼のペインとして開く(ほかのプロジェクトからの依頼を、導入の代わりに、読んで対応させる)")
     g = op.add_mutually_exclusive_group()
     for flag in ("--right", "--below", "--window"):
         g.add_argument(flag, dest="place", action="store_const", const=flag)
@@ -942,7 +978,7 @@ def main():
     if a.cmd == "liaison":
         return liaison_open(a.command, a.model, a.effort) if a.what == "open" else liaison_close()
     if a.cmd == "open":
-        return open_pane(a.no.lstrip("#"), a.note, a.place, a.command, a.model, a.effort, a.judge, a.basis)
+        return open_pane(a.no.lstrip("#"), a.note, a.place, a.command, a.model, a.effort, a.judge, a.basis, a.request)
     if a.cmd == "list":
         return show_list(a.screen)
     if a.cmd == "show":

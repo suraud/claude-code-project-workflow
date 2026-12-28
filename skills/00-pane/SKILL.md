@@ -170,7 +170,7 @@ hook は、プロジェクトの設定に登録する(`~/.claude/settings.json` 
 .claude/pane-judge.json
 ```
 
-どのペインがどのカードかは、tmux のペインの印(`@board_card` と、プロジェクトのフォルダの `@board_root`)で持つ。ペインが閉じると、印も消える。
+どのペインがどのカードかは、tmux のペインの印(`@board_card` と、プロジェクトのフォルダの `@board_root`)で持つ。依頼のペイン(`pane.py open --request`)には、依頼のファイルを入れた印 `@board_request` も付く(いまは、付けるだけで、読むスクリプトはない)。ペインが閉じると、印も消える。
 
 ペインが開いているカードは、タスクボードの「対応中」の節に置く(書き方は `~/.claude/skills/00-board/format.md` の「対応中」の節)。移す・戻すのは `pane.py` の `open` と `close`。ペインが `close` を通らずに消えた分は、メインの発言のたびに hook が戻す。
 

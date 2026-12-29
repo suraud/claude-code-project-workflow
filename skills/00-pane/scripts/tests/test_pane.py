@@ -2286,6 +2286,8 @@ try:
     check("掲示板: 幅に入りきらない分は「ほか N 件」。1 件も入らない幅では、件数だけ。返事待ちがなければ、空",
           notice.line(d17, 42) == "返事待ち 2 件: 紫の色でよいか ・ ほか 1 件" and notice.line(d17, 41) == "返事待ち 2 件"
           and notice.line({"asks": []}, 80) == "" and notice.cells("返事a") == 5)
+    check("掲示板: 枠の 1 行の形は、先頭が「返事待ち N 件」、件名があれば「: 」が続く(tmux の設定の側が、札を分けるのに読む)",
+          re.fullmatch(r"返事待ち \d+ 件(: .+)?", notice.line(d17, 80)) and re.fullmatch(r"返事待ち \d+ 件", notice.line(d17, 30)))
     long17 = {"asks": [{"no": 1, "text": "あ" * 60, "at": ""}]}
     check("掲示板: 長い件名は、枠の行では切る", notice.line(long17, 200) == "返事待ち 1 件: " + "あ" * notice.ITEM_MAX + "…")
     a1 = notice.change("answered", "1", "よい", now=t0 + timedelta(minutes=5))

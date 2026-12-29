@@ -2058,6 +2058,16 @@ check("pane.py: 最初の指示は、文書の全体でなく、要る章だけ�
       "pane.py guide が出す文のとおり" in pn.first_prompt("63", "x") and "pane.py guide judge が出す文のとおり" in pn.first_prompt("63", "x", judge="済みか")
       and "pane.py guide request が出す文のとおり" in pn.first_prompt("63", "x", request="a.md")
       and not any("(1) 読む: " + pn.common.DOC in t for t in (pn.first_prompt("63", "x"), pn.first_prompt("63", "x", judge="済みか"), pn.first_prompt("63", "x", request="a.md"))))
+check("pane.py: 依頼のペインの最初の指示は、TODO.md の現在地(止めている作業)を読ませる。ふつうのペインと、判断だけのペインには、入れない",
+      "TODO.md の現在地(止めている作業がないかを確かめる" in pn.first_prompt("63", "x", request="a.md")
+      and "止めている作業" not in pn.first_prompt("63", "x") and "止めている作業" not in pn.first_prompt("63", "x", judge="済みか"))
+check("pane.py guide request: 依頼のペインの節に、止めている作業を、方法の前と push の前に確かめる、がある(ほかの開き方には、出さない)",
+      "方法を考える前と、push の前に" in pn.guide_text("request") and "変更案の了承だけではやらず" in pn.guide_text("request")
+      and "変更案の了承だけではやらず" not in pn.guide_text(None) and "変更案の了承だけではやらず" not in pn.guide_text("judge"))
+check("SKILL.md: 入れる手順に、依頼で入れるとき、設定のファイルがないとき、写す 5 つの値、試しの時期がある",
+      all(w in (PANE.parent.parent / "SKILL.md").read_text(encoding="utf-8") for w in (
+          "入れてほしいという依頼を受けたときに", "ファイルがなければ、下の hook だけの中身で、新しく作る", "`liaison` を書かなければ、開く",
+          "### 見た目を揃えるときに写す値", '"dummy_style": { "bg": "#050608" }', "1〜5 が全部済んだあとに、1 回")))
 check("pane.py: 設定の引数は、モデルのあと、題名と最初の指示の前に足す",
       pn.claude_cmd("名前", "指示", "claude-test-1", "high", ["--disallowedTools", "mcp__a", "mcp__b"])
       == ["claude", "--model", "claude-test-1", "--effort", "high", "--disallowedTools", "mcp__a", "mcp__b", "-n", "名前", "指示"])

@@ -166,7 +166,8 @@ def move(no, text, note, board, history, now=None):
     stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
     new = "  - 最後の動き: %s %s" % (stamp, text.strip())
     if idx is None:
-        ins = next((i for i in range(start + 1, end) if re.match(r"\s+- \[", lines[i])), end)
+        last = max((i for i in range(start, end) if lines[i].strip()), default=start)  # 後ろの空行は、次のカード(か節)との区切りとして残す
+        ins = next((i for i in range(start + 1, end) if re.match(r"\s+- \[", lines[i])), last + 1)
         lines.insert(ins, new)
         end += 1
     else:

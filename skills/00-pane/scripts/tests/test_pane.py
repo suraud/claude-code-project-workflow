@@ -384,6 +384,26 @@ nk.write_text("## 自分がやる・決める\n\n- #77 課題のないカード\
 check("「課題」の行がないカードでも書ける(課題キーは足さない)",
       card.move("77", "進めた", "", nk, nh, now=t0) == 0 and "課題:" not in nk.read_text(encoding="utf-8") and "最後の動き: 2026-12-21 13:05 進めた" in nk.read_text(encoding="utf-8"))
 
+# 「最後の動き」の行がないカードで、行が入る場所(後ろの空行は、次のカードか節との区切りとして残す)
+BARE = "- #5 行のないカード\n  - 場所: どこか\n  - 次にやること: 何か\n"
+MOVED = BARE + "  - 最後の動き: 2026-12-21 13:05 進めた\n"
+
+
+def moved(tail, card_text=BARE):
+    """カードの後ろに tail が続くボードで move をして、書いたあとの、カードから後ろを返す。"""
+    b = d / "行のないカード.md"
+    b.write_text("## 対応中\n\n" + card_text + tail, encoding="utf-8")
+    card.move("5", "進めた", "", b, nh, now=t0)
+    return b.read_text(encoding="utf-8").split("## 対応中\n\n", 1)[1]
+
+
+for name, tail in (("空行と、次の節の見出し", "\n## 相手の回答待ち\n"), ("空行と、次のカード", "\n- #6 次\n  - 場所: x\n"), ("何もない(ファイルの終わり)", "")):
+    check("行も項目もないカードでは、中身のすぐ次に足し、後ろを変えない: 後ろが、" + name, moved(tail) == MOVED + tail)
+TAIL = "\n## 相手の回答待ち\n"
+check("項目のあるカードでは、項目の前に足す(後ろの空行も残る)", moved(TAIL, BARE + "  - [ ] 1. やる\n") == MOVED + "  - [ ] 1. やる\n" + TAIL)
+check("「最後の動き」がもうあるカードでは、その行を書き換える(後ろの空行も残る)",
+      moved(TAIL, BARE + "  - 最後の動き: 2026-12-20 09:00 前\n") == MOVED + TAIL)
+
 print("== 7-2. card.py を同時に実行する(ロック)")
 lk = d / "lock.json"
 env = dict(os.environ, CARD_LOCK=str(lk))

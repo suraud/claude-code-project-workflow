@@ -51,7 +51,9 @@
      道具のあとに渡す(渡したら、ペインの未読の印 @board_unread を外す)。メインには、発言のときに渡す(連絡係がやったことと、判断が要るので残した件)。
      連絡係(環境変数 BOARD_ROLE=liaison)には、発言のたびに、やること・やらないことを渡し、止まるときに未読が残っていれば、
      続けさせる(連絡係の返事は、利用者が読まないので、返事のあとに続けさせても、2 回目の報告が利用者に出ない)。
-     連絡係が board-check.py を実行するのは、道具の手前で止める(一度出したコメントは次から出ないので、メインが見落とす)
+     連絡係が board-check.py を実行するのは、道具の手前で止める(一度出したコメントは次から出ないので、メインが見落とす)。
+     連絡係の Bash の命令に curl・wget の文字があるときも、道具の手前で止める(組織の hook や許可の設定が、通信の命令に
+     確認の画面を出す環境では、利用者が見ない連絡係の画面が、確認で止まるため。記号も改行もない、grep 1 つだけの命令は通す)
   13. 入力欄に入った文が「【連絡】」で始まる回(メイン・連絡係・スクリプトが入れた文)は、利用者の発言として扱わない。
      やり取りの控えに「利用者」として書かない。見る点 1 と 5 を当てない
   14. 担当のペインと連絡係が、作業中か、止まっているかを、ペインの印 @board_turn に書く(発言のときに working、
@@ -120,6 +122,7 @@
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -651,15 +654,42 @@ def local_gate(data):
 
 
 LIAISON_DENY = re.compile(r"board-check\.py")
+# 連絡係が、Bash の命令に入れない文字(通信の命令の名前)。組織の hook や許可の設定が、通信の命令に確認の画面を出す環境では、
+# 利用者が見ない連絡係の画面が、確認で止まる。名前が文の中にあるだけの命令にも確認を出す設定があるので、文字があれば止める
+LIAISON_NET = re.compile(r"curl|wget")
+LIAISON_JOIN = re.compile(r"[;&|<>`$()\\\n\r]")  # 命令をつなぐ・置き換える記号と、改行
+
+
+def liaison_net_ok(cmd):
+    """通信の命令の名前があっても通す形か。記号も改行もない、grep 1 つだけの命令(その語を含む行を、ファイルから探す道を残す)。"""
+    if LIAISON_JOIN.search(cmd):
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return False
+    return bool(tokens) and tokens[0] == "grep"
 
 
 def liaison_gate(data):
-    """連絡係が、board-check.py を実行するのを止める(一度出したコメントは次から出ないので、メインが見落とす)。"""
+    """連絡係が、board-check.py を実行するのを止める(一度出したコメントは次から出ないので、メインが見落とす)。
+
+    Bash の命令に、通信の命令の名前(curl・wget)の文字があるときも止める(確認の画面で、連絡係が止まらないようにする)。
+    """
     if not common.is_liaison() or (data.get("tool_name") or "") != "Bash":
         return None
-    if LIAISON_DENY.search((data.get("tool_input") or {}).get("command") or ""):
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    if LIAISON_DENY.search(cmd):
         return (f"{TAG}連絡係は、board-check.py を実行しない(一度出したコメントは次から出ないので、メインが見落とす)。"
                 f"課題を確かめる必要があるなら、`{CMD}/pane.py tell メイン --ask '<件>'` でメインに残す。")
+    if LIAISON_NET.search(cmd) and not liaison_net_ok(cmd):
+        return (f"{TAG}連絡係は、Bash の命令に curl・wget の文字を入れない(組織の hook や許可の設定が、確認の画面を出すことがある。"
+                "連絡係の画面は、利用者が見ないので、確認が出ると、箱の知らせが止まる)。"
+                "ファイルから語を探すなら、grep を 1 つだけで打つ(記号 ; & | < > ` $ ( ) \\ と改行を入れない。"
+                "語が 2 つ以上なら、-e を並べる: grep -n -e <語> -e <語> <ファイル>)。または、Read の道具で読む。"
+                "外の情報を確かめる必要があるなら、確認なしで使える、読むだけの道具(MCP など)で読む。なければ、判断が要る件として、"
+                f"`{CMD}/pane.py tell メイン --ask '<件と、判断が要る理由>'` でメインに残す。"
+                "通信そのものを、語を分けて書く、ほかの言語で書く、などの形で打って、確認をすり抜けない。")
     return None
 
 
@@ -1001,7 +1031,8 @@ LIAISON_ROLE = (
     "(4) 判断が要る件(カードの中身の判断、作業のやり直し、人に出すものの了承、メインの仕事)は、処理せずに "
     f"`{CMD}/pane.py tell メイン --ask '<件と、判断が要る理由>'` で残す。"
     f"(5) 処理した件は、やったことを `{CMD}/pane.py tell メイン '<1 行>'` で残す。"
-    "やらないこと: 仕組みを直す、ペインを開く・閉じる、board-check.py の実行、担当のペインが開いているカードの書き換え、利用者への質問。"
+    "やらないこと: 仕組みを直す、ペインを開く・閉じる、board-check.py の実行、担当のペインが開いているカードの書き換え、利用者への質問、"
+    "Bash の命令に curl・wget の文字を入れる(確認の画面で止まるため。hook が止める。語を探すのは、記号でつながない grep 1 つだけで)。"
     "処理が済んだら、短く答えて止まる。")
 
 

@@ -1586,6 +1586,22 @@ rc2, out2 = run("pretool", {"session_id": "BX-L", "tool_name": "Bash", "tool_inp
 rc3, out3 = run("pretool", {"session_id": "BX-M", "tool_name": "Bash", "tool_input": {"command": "~/.claude/skills/00-pane/scripts/" + CHECK + " --force"}}, env=tellenv)
 check("hook: 連絡係が、課題を確かめるスクリプトを実行するのを止める(メインが見落とすため)。ほかの命令と、ほかのセッションは通す",
       '"deny"' in out and "メインが見落とす" in out and out2.strip() == "" and out3.strip() == "")
+net = lambda cmd, env_=None, tool="Bash": run("pretool", {"session_id": "BX-L", "tool_name": tool, "tool_input": {"command": cmd}}, env=env_ or lenv)[1]
+net_deny = ['grep -rn "apiKey\\|curl" docs | head',                                    # 語と、つなぐ記号
+            "~/.claude/skills/00-pane/scripts/pane.py tell メイン --ask 'curl で読む件'",   # 記号はないが、渡す文に語がある
+            "curl -s https://example.com/", "wget -q https://example.com/x",           # 通信そのもの
+            "/usr/bin/grep -n curl a.md", "LC_ALL=C grep -n curl a.md",                # 先頭が grep でない
+            "grep -n curl a.md; ls", "grep -n curl a.md\nls", "grep -n 'curl a.md"]    # つないだもの、改行、読み取れないもの
+outs = [net(c) for c in net_deny]
+check("hook: 連絡係の Bash の命令に、通信の命令の名前の文字があれば、道具の手前で止める(確認の画面で止まらないようにする)。断る文で、別のやり方を渡す",
+      all('"deny"' in o and "grep を 1 つだけ" in o and "Read の道具" in o and "--ask" in o and "すり抜けない" in o for o in outs))
+check("hook: 記号も改行もない、grep 1 つだけの命令は、その文字があっても通す(語を探す道を残す)。文字のない命令も通す",
+      all(net(c).strip() == "" for c in ("grep -n -e apiKey -e curl docs/a.md", "grep -rn 'curl' docs", "  grep -c wget a.md", "ls docs")))
+check("hook: 通信の命令の名前で止めるのは、連絡係の Bash だけ(ほかのセッションと、Bash でない道具は、止めない)",
+      net("curl -s https://example.com/", tellenv).strip() == ""
+      and run("pretool", {"session_id": "BX-L", "tool_name": "Edit", "tool_input": {"file_path": "/tmp/x.md", "old_string": "a", "new_string": "curl"}}, env=lenv)[1].strip() == "")
+check("hook: 連絡係に毎回渡す文に、通信の命令の名前を Bash の命令に入れない決まりがある",
+      "curl・wget の文字を入れる" in run("prompt", {"session_id": "BX-L", "prompt": "こんにちは"}, env=lenv)[1])
 
 ab = Path(tempfile.mkdtemp(prefix="add-")) / "タスクボード.md"
 ab.write_text("# タスクボード\n\n## 自分がやる・決める\n\n- #1 番号のある項目\n  - 課題: PROJ_IN-1\n  - [x] 1. 済んだ\n  - [ ] 3. 残り\n\n"

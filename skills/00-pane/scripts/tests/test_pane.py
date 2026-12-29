@@ -1594,7 +1594,7 @@ net_deny = ['grep -rn "apiKey\\|curl" docs | head',                             
             "grep -n curl a.md; ls", "grep -n curl a.md\nls", "grep -n 'curl a.md"]    # つないだもの、改行、読み取れないもの
 outs = [net(c) for c in net_deny]
 check("hook: 連絡係の Bash の命令に、通信の命令の名前の文字があれば、道具の手前で止める(確認の画面で止まらないようにする)。断る文で、別のやり方を渡す",
-      all('"deny"' in o and "grep を 1 つだけ" in o and "Read の道具" in o and "--ask" in o and "すり抜けない" in o for o in outs))
+      all('"deny"' in o and "grep を 1 つだけ" in o and "Read の道具" in o and "--ask" in o and "言い換えて打ち直してよい" in o and "すり抜けない" in o for o in outs))
 check("hook: 記号も改行もない、grep 1 つだけの命令は、その文字があっても通す(語を探す道を残す)。文字のない命令も通す",
       all(net(c).strip() == "" for c in ("grep -n -e apiKey -e curl docs/a.md", "grep -rn 'curl' docs", "  grep -c wget a.md", "ls docs")))
 check("hook: 通信の命令の名前で止めるのは、連絡係の Bash だけ(ほかのセッションと、Bash でない道具は、止めない)",

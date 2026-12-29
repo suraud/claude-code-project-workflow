@@ -2064,6 +2064,9 @@ check("pane.py: 依頼のペインの最初の指示は、TODO.md の現在地(�
 check("pane.py guide request: 依頼のペインの節に、止めている作業を、方法の前と push の前に確かめる、がある(ほかの開き方には、出さない)",
       "方法を考える前と、push の前に" in pn.guide_text("request") and "変更案の了承だけではやらず" in pn.guide_text("request")
       and "変更案の了承だけではやらず" not in pn.guide_text(None) and "変更案の了承だけではやらず" not in pn.guide_text("judge"))
+check("pane.py guide request: 依頼のペインの節に、記録とコミットの分担がある(メインの節 2-9 にも、同じ分担がある)",
+      "`タスクボード.md` と `タスクボード_経緯.md` は、コミットに入れない" in pn.guide_text("request")
+      and "- 記録とコミットの分担: " in (PANE.parent.parent / "pane.md").read_text(encoding="utf-8"))
 check("SKILL.md: 入れる手順に、依頼で入れるとき、設定のファイルがないとき、写す 5 つの値、試しの時期がある",
       all(w in (PANE.parent.parent / "SKILL.md").read_text(encoding="utf-8") for w in (
           "入れてほしいという依頼を受けたときに", "ファイルがなければ、下の hook だけの中身で、新しく作る", "`liaison` を書かなければ、開く",

@@ -51,6 +51,8 @@
   pane.py close <番号> [--force] [--keep-tabs]
       - カード <番号> のペインを閉じる(このスクリプトで開いたペインだけ)。利用者に言われたときに使う。
         閉じる前に、そのペインの、読んでいないやり取りを出す(見回り)。
+        依頼のペインでは、ペインの返事と hook の点を、最初の 1 行(120 字まで)と全体の字数だけにする(利用者の発言は、全文)。
+        メインが、依頼の中身を読まずに済むようにするため。全部を読むときは、閉じる前に pane.py review <番号> --full
         決まった並びの区画にあるペインは、区画を残して、中身をダミーに戻す(ほかのペインの場所と大きさは、変わらない)。
         下の段が 4 等分・5 等分のときは、区画ごと閉じて、残りを等分に直す
         作業中のペインと、最後に止まったときにカードを更新していないペインは、閉じない(--force で閉じる)
@@ -863,6 +865,9 @@ LOGS = STATE_DIR / "pane-log"          # 担当のペインのやり取りの控
 SEEN = LOGS / "seen.json"              # カードごとの、見回りで読んだ行の数
 HOOKLOG = STATE_DIR / "hook-log.jsonl"
 CUT = 2500                             # 1 つの発言・返事を出す長さ(字)。--full で切らない
+BRIEF = 120                            # 依頼のペインを閉じるときに出す、ペインの返事と hook の点の長さ(字)
+BRIEF_NOTE = ("(依頼のペインなので、ペインの返事と hook の点は、最初の 1 行だけ。利用者の発言は、全文。"
+              "全部を読むときは、閉じる前に pane.py review <番号> --full)")
 # ペインの状態の印(@claude_state)。30-tmux の skill の hook が付ける。なければ「印なし」と出る
 STATES = {"working": "作業中", "done": "応答完了(利用者の返事待ち。裏の作業の結果待ちのこともある)",
           "idle": "待機中(裏の作業の終わりを待っている。利用者の番ではない)",
@@ -939,8 +944,23 @@ def other_sent_lines(no, rows):
     return out
 
 
-def review(only=None, all_=False, full=False, screen=10, drop_closed=True):
-    """担当のペインのやり取りの、読んでいない分を出す。出した分は、読んだものとして控える。"""
+def brief_line(text):
+    """返事の、最初の 1 行(1 行目の印の行は飛ばす)を BRIEF 字までにして、全体の字数を添える。"""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    marks = (common.MARK_HTML.strip(), common.MARK_LOOK.strip(), common.MARK_NONE)
+    body = [l for l in lines if not l.startswith(marks)] or lines
+    first = body[0] if body else ""
+    if len(first) > BRIEF:
+        first = first[:BRIEF] + "…"
+    return "%s(全 %d 字)" % (first, len(text))
+
+
+def review(only=None, all_=False, full=False, screen=10, drop_closed=True, brief=False):
+    """担当のペインのやり取りの、読んでいない分を出す。出した分は、読んだものとして控える。
+
+    brief なら、ペインの返事と hook の点は、最初の 1 行だけを出す(利用者の発言は、全文)。依頼のペインを閉じるときに使う:
+    メインは、依頼の中身を読まない決まりなので、閉じるたびに、やり取りの全文をメインに入れない。
+    """
     seen, opened = _seen(), {p[0]: p for p in panes()}
     nos = set(opened) | ({f.stem for f in LOGS.glob("*.jsonl")} if LOGS.exists() else set())
     nos = sorted((n for n in nos if not only or n == only), key=lambda n: int(n) if n.isdigit() else 0)
@@ -971,6 +991,9 @@ def review(only=None, all_=False, full=False, screen=10, drop_closed=True):
             items += [(h.get("t", ""), "hook(%s・%s)" % (h.get("event"), h.get("kind")), str(h.get("detail", ""))[:300])
                       for h in hooks if h.get("session") in sids and h.get("t", "") >= since]
             for t, who, text in sorted(items, key=lambda x: x[0]):
+                if brief and who != "利用者":  # pane_hook.py の USER
+                    print("  [%s %s] %s" % (t[11:16], who, brief_line(text)))
+                    continue
                 if not full and len(text) > CUT:
                     text = text[:CUT] + "…(あと %d 字。--full で全部)" % (len(text) - CUT)
                 print("  [%s %s]" % (t[11:16], who))
@@ -1005,7 +1028,7 @@ def review(only=None, all_=False, full=False, screen=10, drop_closed=True):
         LOGS.mkdir(parents=True, exist_ok=True)
     if LOGS.exists():
         SEEN.write_text(json.dumps(seen, ensure_ascii=False), encoding="utf-8")
-    print(POINTS)
+    print(BRIEF_NOTE if brief else POINTS)
     return 0
 
 
@@ -1038,7 +1061,9 @@ def close_pane(no, force=False, keep_tabs=False):
         if why:
             print("カード %s 番のペイン(%s)は、閉じなかった: %s。それでも閉じるなら --force" % (no, pane, why))
             return 1
-    review(only=no, screen=0, drop_closed=False)  # 閉じる前に、読んでいないやり取りを出す(見回り)
+    # 閉じる前に、読んでいないやり取りを出す(見回り)。依頼のペイン(印 @board_request)は、見出しの形で出す
+    request = any(tmux("display-message", "-p", "-t", pane, "#{@board_request}")[1].strip() for _, pane, _, _ in have)
+    review(only=no, screen=0, drop_closed=False, brief=request)
     ok = True
     for _, pane, _, _ in have:
         rc = _shut(pane)

@@ -3051,6 +3051,25 @@ else:
         out = pane_py(env, "open", "1", "--request", "docs/90_依頼/2026-01-05_x.md", "--command", "sleep", "900")
         check("依頼のペインとして開くと、ペインに、依頼のファイルの印が付く",
               "1 docs/90_依頼/2026-01-05_x.md" in tm("list-panes", "-a", "-F", "#{@board_card} #{@board_request}"))
+        _long = "🟩 HTML なし(この返事だけ読めば足ります)\n\n依頼を読んだ。" + "あ" * 200 + "\n二行目の中身"
+        _rows = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in [
+            {"t": "2026-01-05T10:00:00", "who": "ペイン", "session": "s1", "text": _long},
+            {"t": "2026-01-05T10:01:00", "who": "利用者", "session": "s1", "text": "はい\n進めてよい"}])
+        _lg = Path(env["HOOK_GATE_STATE"]) / "pane-log"
+        _lg.mkdir(parents=True, exist_ok=True)
+        (_lg / "1.jsonl").write_text(_rows, encoding="utf-8")
+        rc, out = pane_py(env, "close", "1", "--force")
+        check("close: 依頼のペインは、ペインの返事を最初の 1 行だけ出し(1 行目の印は飛ばす)、利用者の発言は全文で出す",
+              rc == 0 and "[10:00 ペイン] 依頼を読んだ。" in out and "(全 %d 字)" % len(_long) in out and "二行目の中身" not in out
+              and "🟩" not in out and "進めてよい" in out and "見る点" not in out and "pane.py review <番号> --full" in out)
+        main, env = fresh({"liaison": False})
+        pane_py(env, "open", "1", "--command", "sleep", "900")
+        _lg = Path(env["HOOK_GATE_STATE"]) / "pane-log"
+        _lg.mkdir(parents=True, exist_ok=True)
+        (_lg / "1.jsonl").write_text(_rows, encoding="utf-8")
+        rc, out = pane_py(env, "close", "1", "--force")
+        check("close: ふつうのカードのペインは、いままでどおり、やり取りの全文と見る点を出す",
+              rc == 0 and "二行目の中身" in out and "🟩" in out and "見る点" in out and "(全 " not in out)
         main, env = fresh({"liaison": False, "pane_env": {"PANE_TEST_X": "設定から", "PANE_TEST_Y": "a b"}})
         _got = Path(tempfile.mkdtemp(prefix="envgot-")) / "got.txt"
         pane_py(env, "open", "1", "--command", "sh", "-c", 'printf "%s/%s/%s" "$PANE_TEST_X" "$PANE_TEST_Y" "$BOARD_CARD" > "$0"; sleep 900', str(_got))

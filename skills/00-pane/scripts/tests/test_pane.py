@@ -1316,6 +1316,74 @@ check("box: 選ぶ画面(入力欄がない)と、❯ のない画面は None",
       and box.parse_input("  ❯ 9. Haiku\n    10. Haiku\n") is None and box.parse_input("何もない") is None
       and box.parse_input("❯ 前の発言\n⏺ 返事\n") is None)
 
+# 本物の Claude Code 2.1.358 から控えた画面(2026-12-29。題名は、試し用)。入力欄の上の線に、題名が右寄せで入る
+_T = "カード99【試し】題名の長いペインを、入力欄の上の線で、どう出すかを確かめるための、長い題名"
+TOPS = {  # 区画の幅: 入力欄の上の線(先頭の「─」は、6 本、1 本、0 本、1 本、0 本)
+    100: "─" * 6 + " " + _T + "… ─",
+    89: "─ " + _T[:-3] + "… ─",
+    66: " " + _T[:32] + "… ─",
+    53: "─ " + _T[:25] + "… ─",
+    40: " " + _T[:19] + "… ─",
+}
+TOP9 = "─" * 9 + " カード99【試し】" + "あ" * 30 + "… ─"   # 幅 89 で、先頭が 9 本になる題名(表示幅 77)
+
+
+def titled(top, w, typed=""):
+    return "⏺ 返事\n" + top + "\n❯\u00a0" + typed + "\n" + "─" * w + "\n  /work | ctx:10k/300k(3%) | …\n  ⏸ manual mode on\n"
+
+
+SEL_MODEL = """▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+  ❯ 1.  Default (recommended) ✔  Opus 5.5 · Org default
+    2.  Opus 5.6                 For complex work and everyday tasks
+  ● High effort ←/→ to adjust
+  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel
+"""
+SEL_PERMIT = """❯ /model
+  ⎿ \u00a0Kept model as Opus 5.5 (default)
+❯ Bash で touch probe.txt を 1 回だけ実行して。説明は不要。
+⏺ 空のファイル probe.txt を作る
+  ⎿  $ touch probe.txt
+""" + "─" * 89 + """
+ Bash command
+ 空のファイル probe.txt を作る
+""" + "╌" * 89 + """
+ touch probe.txt
+""" + "╌" * 89 + """
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to
+      /tmp/probe from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+""" + TOPS[89] + "\n"
+SEL_ASK = """  ⎿ \u00a0Interrupted · What should Claude do instead?
+❯ AskUserQuestion の道具で、「色はどれか」を、赤・青の 2 択で 1
+  回だけ聞いて。ほかは何もしない。
+""" + "─" * 89 + """
+  Ask · 色
+  色はどれか?
+  ❯ 1. 赤
+       赤を選ぶ
+    2. 青
+       青を選ぶ
+    3. Type something else
+  ↑/↓ to navigate · enter to select · esc to cancel
+""" + TOPS[89] + "\n"
+
+check("box: 入力欄の上の線に、題名が入っていても、入力欄を読む(先頭の「─」が 9 本、6 本、1 本、0 本)",
+      all(box._width(t) == w for w, t in TOPS.items()) and box._width(TOP9) == 89
+      and all(box.parse_input(titled(t, w)) == "" and box.parse_input(titled(t, w, "abc")) == "abc" for w, t in TOPS.items())
+      and box.parse_input(titled(TOP9, 89)) == "" and box.parse_input(titled(TOP9, 89, "書きかけ")) == "書きかけ")
+check("box: 本物の選ぶ画面(モデルの選択、コマンドの許可、質問)は、題名の入った線があっても None",
+      box.parse_input(SEL_MODEL) is None and box.parse_input(SEL_PERMIT) is None and box.parse_input(SEL_ASK) is None)
+check("box: 行末が「 ─」でも、表示幅が下の線と違う行は、入力欄の上の線と読まない。下の線がなければ None",
+      box.parse_input("⏺ 表の線 ─\n❯ 前の発言\n" + "─" * 89 + "\n Do you want to proceed?\n ❯ 1. Yes\n") is None
+      and box.parse_input(titled(TOPS[89], 66)) is None
+      and box.parse_input("⏺ 返事\n" + TOPS[89] + "\n❯ \n  /work\n") is None)
+
 
 class FakeTmux:
     """tmux のにせもの。入力欄に打った文字と、送ったキーを覚える。"""

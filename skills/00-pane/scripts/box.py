@@ -35,6 +35,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 import common
@@ -313,21 +314,38 @@ def set_turn(state, main=False):
 RULE = "─" * 10
 
 
+def _width(s):
+    """表示幅(全角は 2 桁、ほかは 1 桁。「─」と「…」も 1 桁)。"""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def _is_top(line, bottom):
+    """入力欄の上の線か。全部が線の行か、題名の入った線。
+
+    Claude Code は、入力欄の上の線に、セッションの題名を右寄せで入れる(「─ 題名 ─」)。題名が長いと、先頭の「─」は
+    1 本や 0 本(行が空白で始まる)になるので、先頭の本数では決めない。題名の入った線は、行末が「 ─」で、表示幅が、
+    入力欄の下の線(bottom。題名は入らない)と同じ行(Claude Code 2.1.358 の、幅 40〜120 の画面で確かめた)。
+    """
+    if line.strip().startswith(RULE):
+        return True
+    t = line.rstrip()
+    return t.endswith(" ─") and _width(t) == _width(bottom.rstrip())
+
+
 def parse_input(screen):
     """ペインの画面の文字から、入力欄の文字を読む。入力欄(罫線の行にはさまれた、❯ で始まる行)がなければ None。
 
-    選ぶ画面(許可、モデルの選択など)には、入力欄がない。そのときは None。
+    上の線には、題名が入ることがある(_is_top)。選ぶ画面(許可、質問、モデルの選択など)には、入力欄がない。そのときは None
+    (選ぶ行の ❯ は、字下げされている。前の発言の ❯ は、上の行が線でない)。
     """
     lines = [l for l in (screen or "").splitlines() if l.strip()]
     idx = [i for i, l in enumerate(lines) if l.startswith("❯")]
     if not idx:
         return None
     i = idx[-1]
-    if i == 0 or not lines[i - 1].strip().startswith(RULE):
-        return None
     rest = lines[i + 1:]
     end = next((k for k, l in enumerate(rest) if l.strip().startswith(RULE)), None)
-    if end is None:
+    if i == 0 or end is None or not _is_top(lines[i - 1], rest[end]):
         return None
     return "".join(x.replace("\u00a0", " ").strip() for x in [lines[i][1:]] + rest[:end])
 
@@ -337,6 +355,7 @@ def input_text(pane):
     return parse_input(out) if rc == 0 else None
 
 
+NO_INPUT = "入力欄を読めなかった"   # 確かめたのは、読めなかったことだけ(選ぶ画面が出ているかは、見ていない)
 WATCHED = "利用者が、そのペインを見ている"
 DRAFT = "入力欄に、書きかけがある"
 CLASH = "ほかの道具が、同時に起こそうとした"
@@ -386,7 +405,7 @@ def poke(pane, check_focus=True, wait=0.5):
         if check_focus and _watched(r):
             return False, WATCHED
         if input_text(pane) is None:
-            return False, "入力欄がない(選ぶ画面が出ている)"
+            return False, NO_INPUT
         mine = "%d.%05d" % (time.time(), os.getpid() % 100000)   # 時刻と、このプロセスの番号(読み直して、自分の印かを見分ける)
         tmux("set-option", "-p", "-t", pane, POKED, mine)
         time.sleep(CLAIM_WAIT if wait else 0)

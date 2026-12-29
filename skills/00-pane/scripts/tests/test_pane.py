@@ -214,6 +214,15 @@ for name, reply, want in [("🟦 の行だけ", "🟦 HTML を見てください
     tr = transcript("x", reply, tools=["ls"])
     got = hg.reply_findings({"session_id": sid, "transcript_path": tr, "last_assistant_message": reply})
     check("1 行目の印(「…を見てください」)は、質問・お願いと数えない: " + name, (hg.NO_NEXT in got) == want)
+for name, reply, want in [("依頼元あての行", plain + "\n\n71_依頼元 へ: 理解は、次のとおり。合っていれば、そう答えてほしい。", False),
+                          ("利用者あての行", plain + "\n\n利用者へ: 答える場所は、依頼元のタブ。変更案を見せた。", False),
+                          ("直接の行", plain + "\n\n**利用者へ(直接):** このタブで答えてほしい。push を打ち直す。", False),
+                          ("メインあての行だけ", plain + "\n\nメインへ: カード 12 番の期限が過ぎている。", True),
+                          ("文の途中の「へ:」(あて先の行に数えない)", plain + "\n\n結果は、次の所へ: 記録に書いた。", True),
+                          ("あて先の行がない", plain + "\n\n51 のペインへ知らせた。", True)]:
+    tr = transcript("x", reply, tools=["ls"])
+    got = hg.reply_findings({"session_id": sid, "transcript_path": tr, "last_assistant_message": reply})
+    check("あて先の行で止まった回は、答え待ちと数える(メインあてだけなら、数えない): " + name, (hg.NO_NEXT in got) == want)
 asked = "確かめました。次の候補はカード 36 番の項目 15 です。どうしますか。"
 tr = transcript("おくった", asked, tools=["ls"])
 check("「送った」回に Backlog との見比べを実行していなければ、控える",

@@ -1411,7 +1411,10 @@ x = tell(tellenv, "36", "--fyi", "仕組みを直した")
 y = tell(tellenv, "36", "課題に新しいコメントが届いた")
 kinds = [(r["kind"], r["from"]) for r in box.peek("36")]
 check("tell: メインは、担当のペインに送れる。--fyi は起こさない知らせ、付けなければ動く必要がある知らせ",
-      x.returncode == 0 and y.returncode == 0 and kinds == [("fyi", "main"), ("act", "main")] and "起こさない" in x.stdout and "次に動くときに届く" in y.stdout)
+      x.returncode == 0 and y.returncode == 0 and kinds == [("fyi", "main"), ("act", "main")] and "起こさない" in x.stdout and "次に動くときに届く" in x.stdout
+      and "見張り" not in x.stdout and "未読の印" not in x.stdout)
+check("tell: 担当のペインを起こせなかったときは、未読の印を付け、起こせるようになったら見張りが起こす、と出す(--fyi では、出さない)",
+      "起こさなかった" in y.stdout and "未読の印を付けた" in y.stdout and "裏の見張りが起こす" in y.stdout and "そのときに届く" in y.stdout)
 x = tell(tellenv, "all", "--fyi", "全部のペインへ")
 check("tell: all は、開いているペインの全部に入れる", x.returncode == 0 and len(box.peek("36")) == 3 and len(box.peek("91")) == 1)
 lenv = dict(tellenv, BOARD_ROLE="liaison")
@@ -1998,7 +2001,7 @@ check("pane.py: 形が違う設定(文字でない値、使えない名前、BOA
                                          {"pane_env": {"BOARD_CARD": "9"}}, {"pane_env": ["A=1"]})] == [1] * 6
       and pn.pane_launch({"pane_args": "--x", "pane_env": {"A": "1"}})[:2] == ([], ["A=1"]))
 
-print("== 16. 連絡係の「判断が要る件」で、止まっているメインを起こす(poke の時刻の印、wake_main、nudge、起こされた回の文)")
+print("== 16. 止まっているメインと担当のペインを起こす(poke の時刻の印、wake_main、nudge、未読の印、起こされた回の文)")
 
 
 class FakeTmux16(FakeTmux):
@@ -2130,14 +2133,15 @@ check("tell: --ask でない知らせ(連絡係がやったこと)では、メ�
 check("nudge_start: 試しのときは、見張りを始めない", box.nudge_start() is False)
 
 
-def nudge_with(pokes, asks_left, inputs=None, pane="%17", **kw):
-    """見張りを、にせものの部品で回す。pokes: poke が順に返す値。asks_left: 何回目の poke のあとに、未読がなくなるか(None は、残り続ける)。
+def nudge_with(pokes, asks_left, inputs=None, pane="%17", cards=None, **kw):
+    """見張りを、にせものの部品で回す。pokes: poke が順に返す値(ペインを受けて、値を返す関数でもよい)。asks_left: 何回目の poke のあとに、未読がなくなるか(None は、残り続ける)。
+    cards: 届いていない知らせがある担当のペイン(回った回数と、起こせた回数を受けて、{カードの番号: ペイン} を返す関数。なければ、なし)。
     (終わった理由, poke を呼んだ回数, 回った回数)。"""
     st = {"poke": 0, "ok": 0, "loop": 0}
-    keep = (box.poke, box.asks, box.main_pane, box.input_text)
+    keep = (box.poke, box.asks, box.main_pane, box.input_text, box.card_waits)
 
     def fake_poke(p, **_k):
-        r = pokes[min(st["poke"], len(pokes) - 1)]
+        r = pokes(p) if callable(pokes) else pokes[min(st["poke"], len(pokes) - 1)]
         st["poke"] += 1
         st["ok"] += 1 if r[0] else 0
         return r
@@ -2151,12 +2155,13 @@ def nudge_with(pokes, asks_left, inputs=None, pane="%17", **kw):
     box.asks = lambda: [] if asks_left is not None and st["ok"] >= asks_left else [{"kind": "ask"}]
     box.main_pane = lambda: pane
     box.input_text = lambda _p: (inputs[min(st["loop"], len(inputs) - 1)] if inputs else "")
+    box.card_waits = lambda: cards(st["loop"], st["ok"]) if cards else {}
     try:
         why = box.nudge(sleep=fake_sleep, **kw)
     except RuntimeError as e:
         why = str(e)
     finally:
-        box.poke, box.asks, box.main_pane, box.input_text = keep
+        box.poke, box.asks, box.main_pane, box.input_text, box.card_waits = keep
     return why, st["poke"], st["loop"]
 
 
@@ -2181,6 +2186,62 @@ with open(box.DIR / "nudge.lock", "a") as lf16:
     held16 = nudge_with([(True, "")], None)
 check("nudge: もう別の見張りが動いていれば、あとから始めたほうは、何も打たずに終わる(見張りは、1 プロジェクトに 1 つ)",
       held16[:2] == ("もう、別の見張りが動いている", 0))
+
+# 担当のペインあての、届いていない知らせ(act): 見張りが起こし直し、ペインに未読の印を付ける
+check("nudge: 担当のペインを起こせないあいだ(利用者が見ている)は、確かめ直し、起こせたら、未読がなくなって終わる(メインあての件がなくても、回る)",
+      nudge_with([(False, box.WATCHED), (False, box.WATCHED), (True, "")], 0, cards=lambda _l, ok: {} if ok else {"55": "%8"})
+      == ("未読がなくなった", 3, 3))
+check("nudge: メインと担当のペインの両方に件があれば、どちらも起こす。起こす回数の上限は、相手ごと",
+      nudge_with([(True, "")], None, cards=lambda _l, _ok: {"55": "%8"})[:2]
+      == ("%d 回起こしたが、読まれなかった" % box.NUDGE_POKES, box.NUDGE_POKES * 2))
+# 55 番(%8)は、起こせるが読まれない。56 番(%9)は、利用者が見ていて起こせない(見張りは、回り続ける)。55 番の未読は、3 回目だけ、ない
+check("nudge: 相手の未読がなくなったら、その相手の起こした回数を捨てる(同じペインに、あとから届いた件も、上限まで起こす)",
+      nudge_with(lambda pn16: (True, "") if pn16 == "%8" else (False, box.WATCHED), 0,
+                 cards=lambda l, _ok: {} if l >= 8 else ({"56": "%9"} if l == 2 else {"55": "%8", "56": "%9"}))
+      == ("未読がなくなった", 8 + box.NUDGE_POKES * 2, 8))
+dw = box.DRAFT_WAIT
+box.DRAFT_WAIT = 3600
+why16, n_poke, n_loop = nudge_with([(False, box.DRAFT)], 0, inputs=["書きかけ"], cards=lambda l, _ok: {} if l >= 5 else {"55": "%8"})
+box.DRAFT_WAIT = dw
+check("nudge: 担当のペインも、書きかけで起こせなかったあとは、入力欄が変わるまで、打ち直さない", (why16, n_poke, n_loop) == ("未読がなくなった", 1, 5))
+
+calls16 = []
+box.tmux = lambda *a: (calls16.append(a), (0, ""))[1]
+box.put("55", "仕組みを直した", box.FYI)
+n_fyi = box.mark_card("55", "%8")
+box.put("55", "課題に新しいコメントが届いた")
+box.put("55", "もう 1 件")
+n_act = box.mark_card("55", "%8")
+box.mark_card("55", "")
+old_pane = os.environ.get("TMUX_PANE")
+os.environ["TMUX_PANE"] = "%8"
+keep_pc = hg.pane_card
+hg.pane_card = lambda: "55"
+try:
+    note16 = hg.box_note({})
+finally:
+    hg.pane_card = keep_pc
+    if old_pane is None:
+        os.environ.pop("TMUX_PANE")
+    else:
+        os.environ["TMUX_PANE"] = old_pane
+box.tmux = real_tmux
+check("mark_card: 届いていない知らせ(act)の数を、ペインの印(@board_unread)に出す。起こさずに渡す知らせ(fyi)は、数えない。ペインがなければ、何もしない",
+      (n_fyi, n_act) == (0, 2) and calls16[:2] == [("set-option", "-p", "-u", "-t", "%8", box.UNREAD),
+                                                    ("set-option", "-p", "-t", "%8", box.UNREAD, "2")])
+check("hook: 担当のペインに未読を渡したら、未読の印を外す",
+      "もう 1 件" in note16 and calls16[2:] == [("set-option", "-p", "-u", "-t", "%8", box.UNREAD)] and box.peek("55") == [])
+keep_cp = common_mod.card_panes
+common_mod.card_panes = lambda: [("55", "%8", "claude", False), ("56", "%9", "claude", False), ("57", "%7", "claude", True)]
+box.put("55", "届いていない知らせ")
+box.put("56", "起こさずに渡す知らせ", box.FYI)
+box.put("57", "終わったペインあての知らせ")
+waits16 = box.card_waits()
+common_mod.card_panes = keep_cp
+for no16 in ("55", "56", "57"):
+    box.take(no16)
+check("card_waits: 見張りが起こす担当のペインは、届いていない act がある、開いているペインだけ(fyi だけのペイン、終わったペインは、入れない)",
+      waits16 == {"55": "%8"})
 
 m16 = dict(tenv, CLAUDE_CODE_SESSION_ID="M16")
 subprocess.run([sys.executable, str(HOOK), "main", "on"], env=m16, capture_output=True, text=True)

@@ -8,7 +8,11 @@
   - 担当のペインが動く必要がある知らせ(種類 act)だけは、止まっているペインを、決まった 1 行で起こす(poke)。
     本文は、その回の発言の hook が渡す
   - メインは、連絡係が残した「判断が要る件」(種類 ask)が届いたときだけ、同じ 1 行で起こす(wake_main)。
-    届いたときに起こせなければ、裏の見張り(nudge)が、起こせるようになるまで確かめる。ほかの知らせでは、起こさない
+    ほかの知らせでは、起こさない
+  - 届いたときに起こせなければ(担当のペインの act、メインの ask)、裏の見張り(nudge)が、起こせるようになるまで確かめる
+  - 担当のペインに、届いていない act があるあいだ、そのペインに、未読の数の印(@board_unread)を付ける(mark_card)。
+    hook が未読を渡したら、外す。枠に出すのは、枠の書式(pane-border-format)の側で、#{@board_unread} を読んで出す。
+    枠の題名(pane_title)は、Claude Code が書き換えるので、使わない
 
 入力欄に文字を入れる前に確かめること(poke): ペインが止まっている、利用者がそのペインを見ていない、入力欄がある。
 入力欄が空かどうかは、画面からは見分けにくい(薄い字の案内が出る)ので、決まった 1 行を打ってから読み直し、
@@ -47,9 +51,10 @@ POKED = "@poke_at"       # 入力欄に打とうとした時刻の印(ペイン�
 POKE_GAP = 5             # 印が、この秒数より新しいペインは、過ぎるまで待ってから、状態を読み直す(起こされた回が始まるのを待つ)
 CLAIM_WAIT = 0.15        # 印を付けてから、読み直すまでの秒数(同時に付けた、ほかの道具の印が見えるのを待つ)
 MAIN_MARK = "@board_main"  # メインのペインの印(値は、プロジェクトのフォルダ)。メインの発言の hook が付ける
-NUDGE_EVERY = 20         # 見張りが、メインを起こせるかを確かめる間隔(秒)
-NUDGE_MAX = 8 * 3600     # 見張りが動く長さの上限(秒)。過ぎたら終わる(件は箱に残り、次のメインの発言で渡る)
-NUDGE_POKES = 2          # 見張りが、メインを起こす回数の上限(起こしても読まれないときに、起こし続けないように)
+UNREAD = "@board_unread"   # 担当のペインに、届いていない知らせ(act)の数を出す印(ペインのオプション)。枠の書式が読む
+NUDGE_EVERY = 20         # 見張りが、相手(メイン、担当のペイン)を起こせるかを確かめる間隔(秒)
+NUDGE_MAX = 8 * 3600     # 見張りが動く長さの上限(秒)。過ぎたら終わる(件は箱に残り、相手の次の発言で渡る)
+NUDGE_POKES = 2          # 見張りが、ひとつの相手を起こす回数の上限(起こしても読まれないときに、起こし続けないように)
 DRAFT_WAIT = 300         # 書きかけで起こせなかったあと、入力欄が変わらなければ、この秒数は打ち直さない
 ACT, FYI, ASK, DONE, JUDGE = "act", "fyi", "ask", "done", "judge"
 # act: ペインが動く必要がある / fyi: 何もしなくてよい / ask: 判断が要る件(メインあて) / done: 連絡係がやったこと(メインあて) / judge: 判断だけのペインの知らせ(メインあて。hook が入れる)
@@ -272,6 +277,30 @@ def card_pane(no):
     return next((p[1] for p in common.card_panes() if p[0] == no and not p[3]), None)
 
 
+def acts(no):
+    """カード no の担当のペインあての、動く必要がある知らせ(act)の未読。起こさずに渡す知らせ(fyi)は、数えない。"""
+    return [r for r in peek(no) if r.get("kind") == ACT]
+
+
+def mark_card(no, pane=None):
+    """担当のペインの印(UNREAD)を、箱の未読(act)の数に合わせる。未読がなければ、外す。(未読の数)。
+    pane を渡さなければ、カードの番号から探す。ペインがなければ、何もしない。"""
+    pane = pane or card_pane(no)
+    n = len(acts(no))
+    if not re.fullmatch(r"%\d+", str(pane or "")):
+        return n
+    if n:
+        tmux("set-option", "-p", "-t", pane, UNREAD, str(n))
+    else:
+        tmux("set-option", "-p", "-u", "-t", pane, UNREAD)
+    return n
+
+
+def card_waits():
+    """届いていない act がある、開いている担当のペイン。{カードの番号: ペイン}。見張り(nudge)が起こす相手。"""
+    return {p[0]: p[1] for p in common.card_panes() if not p[3] and acts(p[0])}
+
+
 def set_turn(state, main=False):
     """このペインが作業中(working)か、止まっている(done)かを、ペインの印 @board_turn に書く。
     pane.py が開いたペイン(担当のペイン、連絡係)と、メイン(main=True。hook が渡す)だけ。
@@ -454,7 +483,7 @@ def wake_main():
 
 
 def nudge_start():
-    """メインを起こせるようになるまで確かめる見張り(pane.py nudge)を、切り離して始める。(始めたか)。
+    """相手(メイン、担当のペイン)を起こせるようになるまで確かめる見張り(pane.py nudge)を、切り離して始める。(始めたか)。
     もう動いていれば、あとから始めたほうが、すぐに終わる。試しのときは、始めない。"""
     if os.environ.get("HOOK_GATE_PANES") is not None:
         return False
@@ -468,12 +497,14 @@ def nudge_start():
 
 
 def nudge(every=NUDGE_EVERY, limit=NUDGE_MAX, sleep=time.sleep):
-    """見張り。メインあての「判断が要る件」の未読が残っているあいだ、every 秒おきに、メインを起こせるかを確かめる。
-    終わった理由を返す。
+    """見張り。届いていない件(メインあての「判断が要る件」、担当のペインあての act)が残っているあいだ、every 秒おきに、
+    相手を起こせるかを確かめる。終わった理由を返す。
 
-    終わるのは、未読がなくなった(メインが読んだ。利用者がメインで話して渡った場合も)、メインのペインがなくなった、
-    NUDGE_POKES 回起こした、limit 秒が過ぎた、もう別の見張りが動いている、のどれか。
+    終わるのは、未読がなくなった(相手が読んだ。利用者がそのペインで話して渡った場合も)、起こせる相手がいなくなった
+    (メインのペインがなくなった、どの相手も NUDGE_POKES 回起こした)、limit 秒が過ぎた、もう別の見張りが動いている、のどれか。
+    担当のペインは、開いているものだけが相手(閉じたペインの件は、箱に残る)。起こす条件は、poke のとおり。
     書きかけで起こせなかったあとは、入力欄が変わるか、DRAFT_WAIT 秒たつまで、打ち直さない(書きかけに、何度も打って消さない)。
+    起こした回数と、書きかけの控えは、相手ごとに持ち、その相手の未読がなくなったら捨てる(次の件は、数え直す)。
     """
     DIR.mkdir(parents=True, exist_ok=True)
     with open(DIR / "nudge.lock", "a") as f:
@@ -485,20 +516,31 @@ def nudge(every=NUDGE_EVERY, limit=NUDGE_MAX, sleep=time.sleep):
                 if i == 4:
                     return "もう、別の見張りが動いている"
                 sleep(1)
-        start, pokes, draft = time.time(), 0, None
+        start, pokes, draft = time.time(), {}, {}
         while time.time() - start < limit:
-            if not asks():
+            todo = dict(card_waits())
+            if asks():
+                todo[MAIN] = main_pane()
+            if not todo:
                 return "未読がなくなった"
-            pane = main_pane()
-            if not pane:
+            for gone in [w for w in list(pokes) + list(draft) if w not in todo]:
+                pokes.pop(gone, None)
+                draft.pop(gone, None)
+            live = {w: p for w, p in todo.items() if p and pokes.get(w, 0) < NUDGE_POKES}
+            if not live:
+                if any(todo.values()):
+                    return "%d 回起こしたが、読まれなかった" % NUDGE_POKES
                 return "メインのペインがなくなった"
-            if pokes >= NUDGE_POKES:
-                return "%d 回起こしたが、読まれなかった" % pokes
-            before = input_text(pane)
-            if not (draft and before == draft[0] and time.time() - draft[1] < DRAFT_WAIT):
+            for who, pane in live.items():
+                before, d = input_text(pane), draft.get(who)
+                if d and before == d[0] and time.time() - d[1] < DRAFT_WAIT:
+                    continue
                 ok, why = poke(pane)
-                pokes += 1 if ok else 0
-                draft = (before, time.time()) if why == DRAFT else None
+                pokes[who] = pokes.get(who, 0) + (1 if ok else 0)
+                if why == DRAFT:
+                    draft[who] = (before, time.time())
+                else:
+                    draft.pop(who, None)
             sleep(every)
         return "上限の時間が過ぎた"
 

@@ -47,7 +47,7 @@
      Write は覚えている中身で全体を書き戻すので、別のセッションが書いた分を消すため。Edit は止めない
   10. 担当のペインが、HTML を report-tab.py open で直接開こうとしたら、pane.py show に回す(カードの番号を入れるため)
   12. 連絡(メイン・連絡係・担当のペインの間の知らせ。しくみは box.py の先頭)。箱の未読を、担当のペインには、発言のときと
-     道具のあとに渡す。メインには、発言のときに渡す(連絡係がやったことと、判断が要るので残した件)。
+     道具のあとに渡す(渡したら、ペインの未読の印 @board_unread を外す)。メインには、発言のときに渡す(連絡係がやったことと、判断が要るので残した件)。
      連絡係(環境変数 BOARD_ROLE=liaison)には、発言のたびに、やること・やらないことを渡し、止まるときに未読が残っていれば、
      続けさせる(連絡係の返事は、利用者が読まないので、返事のあとに続けさせても、2 回目の報告が利用者に出ない)。
      連絡係が board-check.py を実行するのは、道具の手前で止める(一度出したコメントは次から出ないので、メインが見落とす)
@@ -926,6 +926,10 @@ def box_note(data=None, woke=False):
     new = box.take(pc)
     if not new:
         return ""
+    try:
+        box.mark_card(pc, os.environ.get("TMUX_PANE"))  # 渡したので、ペインの未読の印を外す(tell が、起こせなかったときに付ける)
+    except Exception:
+        pass
     log("box", "pane", " / ".join(str(r.get("id")) for r in new), (data or {}).get("session_id"))
     msg = f"【00-pane: 連絡が届いた(利用者の入力ではない)】{NOTE_RULE}\n- " + "\n- ".join(box.line(r) for r in new)
     if woke:

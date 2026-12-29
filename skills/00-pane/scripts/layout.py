@@ -49,7 +49,7 @@ BOTTOM = 70        # 下の段の高さ(ウィンドウの高さに対する割�
 MIN_CELL = 20      # 区画の幅がこれより狭くなるウィンドウでは、並びを作らない
 MIN_LINES = 5      # 段の高さがこれより低くなるウィンドウでは、並びを作らない
 SLOT_L, SLOT_R = "liaison", "row"
-TITLE = {SLOT_L: "連絡係(開いていない)", SLOT_R: "空き"}
+TITLE = {SLOT_L: "連絡係(開いていない)", SLOT_R: "Zzz"}   # ダミーの区画の名前(枠に出る題名)
 KIND = {SLOT_L: "liaison", SLOT_R: "card"}   # dummy.py に渡す種類
 KEEP = ("@board_slot", "@board_root")        # 区画をダミーに戻すときに、残す印
 # 連絡係の色(背景、文字、枠の線)。設定の liaison_style で替える。false で、色を付けない

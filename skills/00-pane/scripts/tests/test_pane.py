@@ -2271,6 +2271,26 @@ check("ダミー: 画像を読めないときは、札を出す",
 check("ダミー: 星空と文字の雨にも、何の区画かを書く",
       "空き ─ 担当のペインが、ここに開く" in _plain(dm.art_stars("card", 60, 12, 0, {"seed": 1}))
       and "連絡係 ─ 開いていない" in _plain(dm.art_rain("liaison", 60, 12, 0, {"seed": 1})))
+_wk = {"seed": 3, "sim": True}
+_w30 = _plain(dm.art_work("card", 60, 12, 30, _wk))
+check("ダミー(work): Claude Code の出力のような流れを出す(札も、何の区画かの行も出さない)",
+      "esc to interrupt" in _w30 and "⏺" in _w30 and "Zzz" not in _w30 and "担当のペインが、ここに開く" not in _w30 and "空き" not in _w30)
+check("ダミー(work): 時間がたつと、流れが進む。中身が変わらないあいだは、同じリストを返す(書き直しを省くため)",
+      _plain(dm.art_work("card", 60, 12, 60, _wk)) != _w30
+      and dm.art_work("card", 60, 12, 60, _wk) is dm.art_work("card", 60, 12, 60, _wk))
+check("ダミー(work): 連絡係の区画には出さず、札を出す(設定から選ぶときも、動かない札になる)",
+      "連絡係は、開いていない" in _plain(dm.art_work("liaison", 60, 12, 30, {"seed": 3, "sim": True}))
+      and dm.choose("work") == (dm.art_work, None, dm.W_TICK) and dm.choose("work", "liaison") == (dm.art_sign, None, None))
+check("ダミー(work): せまい区画(幅 20 桁未満、高さ 5 行未満)でも、桁数と行数ちょうどに描く",
+      all(len(rows) == h and all(dm.width(re.sub(r"\x1b\[[0-9;]*m", "", "".join(r))) == w for r in rows)
+          for w, h in ((1, 1), (2, 2), (5, 2), (18, 4), (19, 3), (12, 30), (200, 3))
+          for rows in (dm.art_work("card", w, h, t, {"seed": 5, "sim": True}) for t in (0, 3, 45))))
+_a, _b = [["a", "b"], ["c", "d"], ["e", "f"]], [["a", "b"], ["c", "X"], ["e", "f"]]
+_txt, _cur = dm.render_diff(_b, ["".join(r) for r in _a])
+check("ダミー: 動く絵は、前と違う行だけを書く(最初と、行の数が変わったときは、全部を書く)",
+      _txt == "\x1b[2;1HcX" + dm.RESET and _cur == ["ab", "cX", "ef"]
+      and dm.render_diff(_b, None)[0] == dm.render(_b) and dm.render_diff(_b, ["ab"])[0] == dm.render(_b)
+      and dm.render_diff(_b, _cur)[0] == "")
 import struct as _st  # noqa: E402
 _px = bytes([0, 0, 255, 0, 255, 0, 0, 0]) + bytes([255, 0, 0, 255, 255, 255, 0, 0])   # 下の行(赤、緑)、上の行(青、白)。行は 4 バイトの倍数
 _bmp = b"BM" + _st.pack("<IHHI", 54 + len(_px), 0, 0, 54) + _st.pack("<IiiHHIIiiII", 40, 2, 2, 1, 24, 0, len(_px), 2835, 2835, 0, 0) + _px
@@ -2351,6 +2371,9 @@ else:
               rc == 0 and exact(main) and not rest and li["dummy"] == "1" and all(p["dummy"] == "1" for p in row)
               and "下の段は、空き | 空き | 空き" in out)
         check("layout: 実行したセッションに、メインの印が付く", "メインにした" in out)
+        check("layout: 空きの区画の名前(枠に出る題名)は「Zzz」。連絡係の空きは「連絡係(開いていない)」",
+              [tm("display-message", "-p", "-t", p["id"], "#{pane_title}") for p in row] == ["Zzz"] * 3
+              and tm("display-message", "-p", "-t", li["id"], "#{pane_title}") == "連絡係(開いていない)")
         ids = [li["id"]] + [p["id"] for p in row]
         pane_py(env, "layout")
         li, row, _rest, _sz, _z = shape(main)
@@ -2640,6 +2663,41 @@ else:
         check("設定をあとから直すと、次に並びを確かめるときに、色が替わる(消した色は、外れる)",
               row[0]["card"] == "2" and "window-style" not in popts(row[0]["id"]) and "@board_bg" not in popts(row[0]["id"])
               and all("window-style bg=#111111" in popts(p["id"]) for p in row[1:]))
+        # ---- 空きの絵が work のとき ----
+        def alive(pid):
+            return bool(subprocess.run(["ps", "-p", str(pid), "-o", "pid="], capture_output=True, text=True).stdout.strip())
+
+        def gone(pids):
+            for _ in range(30):
+                if not any(alive(x) for x in pids):
+                    return True
+                time.sleep(0.1)
+            return False
+
+        def pids_of(pane):
+            """ペインで動いているプログラムと、その子の番号。"""
+            pid = tm("display-message", "-p", "-t", pane, "#{pane_pid}")
+            kids = subprocess.run(["pgrep", "-P", pid], capture_output=True, text=True).stdout.split()
+            return [int(x) for x in [pid] + kids]
+
+        main, env = fresh({"liaison": False, "dummy": "work"})
+        pane_py(env, "layout")
+        time.sleep(1.5)
+        li, row, _rest, _sz, _z = shape(main)
+        _shot = tm("capture-pane", "-p", "-t", row[0]["id"])
+        check("空きの絵が work: 空きの区画に、流れが出る(札は出ない)。連絡係の空きは、札のまま",
+              "esc to interrupt" in _shot and "Zzz" not in _shot and "Zzz" in tm("capture-pane", "-p", "-t", li["id"]))
+        _p0 = pids_of(row[0]["id"])
+        pane_py(env, "open", "1", "--command", "sleep", "900")
+        check("空きの絵が work: 担当のペインを開くと、流れのプログラムは終わる(残らない)", bool(_p0) and gone(_p0))
+        pane_py(env, "close", "1", "--force")
+        time.sleep(1.5)
+        row = shape(main)[1]
+        check("空きの絵が work: 担当のペインを閉じると、区画に、流れが戻る",
+              row[0]["dummy"] == "1" and "esc to interrupt" in tm("capture-pane", "-p", "-t", row[0]["id"]))
+        _pids = [x for p in [shape(main)[0]] + shape(main)[1] for x in pids_of(p["id"])]
+        tm("kill-server")
+        check("空きの絵が work: tmux が区画を閉じると、流れのプログラムは終わる(残らない)", gone(_pids))
         main, env = fresh(cfg_bg)
         root = env["BOARD_ROOT"]
         old1 = tm("new-window", "-d", "-P", "-F", "#{pane_id}", "sleep 900")

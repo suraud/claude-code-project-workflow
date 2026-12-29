@@ -10,10 +10,13 @@
   sign   札だけ(真ん中に「Zzz」。その下に、何の区画か)。動かない
   stars  星空。ゆっくり瞬く
   rain   文字の雨。動く
+  work   Claude Code の出力のような、作りものの文字が、処理中のように流れ続ける(札も、下の行も出さない)。
+         連絡係の区画には出さない(札を出す)
   画像のファイルか、画像の入ったフォルダのパス(プロジェクトのフォルダから見たパスでもよい)
          その画像を、区画いっぱいに出す。フォルダのときは、区画ごとに別の画像を選ぶ。
          画像の読み込みには、macOS の sips か、ImageMagick(magick、convert)を使う。どちらもなければ、札を出す
 """
+import collections
 import os
 import random
 import re
@@ -33,7 +36,7 @@ import common  # noqa: E402
 
 SIGN = "Zzz"   # 札の真ん中に出す文字
 LABEL = {"card": ("空き", "担当のペインが、ここに開く"), "liaison": ("連絡係", "開いていない")}   # 何の区画か(絵の下に出す)
-ARTS = ("sign", "stars", "rain")
+ARTS = ("sign", "stars", "rain", "work")
 IMAGES = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".webp")
 RESET = "\x1b[0m"
 GLYPHS = "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜｦﾝ0123456789"
@@ -165,6 +168,296 @@ def art_rain(kind, w, h, t, st):
     return overlay(rows, [(y, left, s, fg(57, 255, 20))], w)
 
 
+# ---- 絵 work: Claude Code の出力のような、作りものの流れ(流す文字は、全部、作りもの) ----
+W_TICK = 0.04   # 流れを進める間隔の秒
+W_BASE, W_DIM, W_FAINT = fg(100, 112, 132), fg(66, 76, 94), fg(44, 52, 66)   # 文字の色は、暗め(背景に下げる)
+W_ORANGE, W_GREEN, W_RED, W_YEL = fg(170, 104, 62), fg(72, 130, 100), fg(142, 76, 86), fg(134, 120, 72)
+W_FILES = ["src/layout/grid.ts", "src/layout/pane.ts", "src/layout/split.ts", "src/render/frame.ts", "src/render/border.ts",
+           "src/store/cards.ts", "src/theme/colors.ts", "src/input/keys.ts", "tests/grid.test.ts", "tests/pane.test.ts",
+           "tests/frame.test.ts", "docs/design.md"]
+W_TESTS = [f for f in W_FILES if f.startswith("tests/")]
+W_PATS = ["splitWidth", "MIN_ROWS", "drawBorder", "visible\\(", "margin", "TODO"]
+W_DIFFS = [("const w = cols / n", "const w = Math.floor(cols / n)", "const rest = cols - w * n"),
+           ("if (rows < 2) return", "if (rows < MIN_ROWS) return []", 'log.debug("too small", rows)'),
+           ("return panes.map(draw)", "return panes.filter(visible).map(draw)", "const visible = (p) => p.w > 0 && p.h > 0"),
+           ("let x = 0", "let x = margin", "const margin = opts.margin ?? 1"),
+           ("border.draw(x, y)", "border.draw(x, y, style)", "const style = theme.border(p.role)")]
+W_FOUND = ["並びの計算は splitWidth に集まっていました。幅が奇数のとき、余りの 1 ますが右端に寄ります。",
+           "境目の線は、区画の幅に入れずに数えています。ここが、ずれの元のようです。試しで押さえてから直します。",
+           "同じ形の関数が 3 つありました。呼び出しているのは 2 か所だけなので、1 つにまとめられます。",
+           "色の決まりは colors.ts の 1 か所だけです。区画の役割ごとに、地と線の色を返しています。"]
+W_FIXED = ["試しが 1 件落ちました。境目の線を数に入れていなかったのが原因です。直します。",
+           "落ちたのは、幅が奇数のときの分け方です。余りを、最後の区画に足す形に直します。"]
+W_PASSED = ["直しました。試しは、全部通っています。", "通りました。型の検査も流しておきます。"]
+W_EXPLAIN = [("変えた所は 3 つです。", ["余りの 1 ますを、最後の区画に足すようにした", "境目の線を、幅の計算に入れた",
+                                "幅が 2 ます未満の区画は、描かないようにした"]),
+             ("次の順で進めます。", ["いまの動きを、試しで押さえる", "分け方の計算を直す", "描く側を、新しい計算に合わせる",
+                              "型の検査と、試しを全部流す"]),
+             ("確かめたことは 2 つです。", ["幅が奇数でも、区画の合計が画面の幅と合う", "区画が 1 つのときも、線が欠けない"])]
+W_TODOS = ["並びの計算を読む", "試しを足す", "境目のずれを直す", "描く側を合わせる", "型の検査を通す", "記録を書く"]
+W_TASKS = ["並びの計算を調べる", "試しの抜けを探す", "色の決まりを調べる", "境目の描き方を調べる"]
+W_ASKS = ["境目の計算を見直して", "幅が奇数のときも、そろうようにして", "試しを足して、全部流して", "同じ形の関数をまとめて"]
+W_VERBS = ["Computing", "Pondering", "Wrangling", "Simmering", "Percolating", "Churning", "Tinkering", "Brewing"]
+W_SPIN = "✻✽✶✳✢·✢✳✶✽"
+
+
+def wrap(text, w):
+    """文を、幅 w ごとの行に分ける。"""
+    out, cur, used = [], "", 0
+    for c in text:
+        k = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        if used + k > w:
+            out.append(cur)
+            cur, used = "", 0
+        cur, used = cur + c, used + k
+    return out + [cur]
+
+
+class Work:
+    """流れの台本。場面(調べる、直して試す、説明を書く、計画、手分け、長い処理)が、順不同で一巡りずつ続く。
+
+    場面は、(待つ秒, 操作, 行) を順に出す。操作は add(行を足す)、set(最後の行を書き換える)、pop(最後の行を消す)、
+    wait(何もしない)。行は、[(色, 文)] の並び。待つ秒は、場面の速さ(tempo)を掛ける。負の値は、掛けない(本当の秒)。
+    """
+
+    def __init__(self, seed):
+        self.rnd = random.Random(seed)
+        self.lines = collections.deque(maxlen=300)
+        self.gen = self.script()
+        self.now, self.next_at, self.t0 = 0.0, 0.3, 0.0
+        self.tok, self.rate, self.tempo, self.verb, self.done, self.w = 0.0, 30.0, 1.0, W_VERBS[0], 1, 80
+        self.key, self.grid = None, None
+
+    # -- 行の部品
+    @staticmethod
+    def head(name, arg):
+        return [(W_ORANGE, "⏺ "), (W_BASE, name), (W_DIM, "(%s)" % arg)]
+
+    @staticmethod
+    def res(i, segs):
+        return [(W_DIM, "  ⎿  " if i == 0 else "     ")] + segs
+
+    def say(self, text):
+        """文が、数文字のかたまりで出る。かたまりの間は、たいてい短く、ときどき詰まる。"""
+        rnd = self.rnd
+        self.rate = 90.0
+        for li, ln in enumerate(wrap(text, max(20, self.w - 8))):
+            pos, op = 0, "add"
+            while pos < len(ln):
+                pos += rnd.randint(1, 5)
+                yield (rnd.choice([0.02, 0.02, 0.03, 0.03, 0.04, 0.05, 0.05, 0.22]), op,
+                       [(W_ORANGE, "⏺ ") if li == 0 else (W_BASE, "  "), (W_BASE, ln[:pos])])
+                op = "set"
+        self.rate = 30.0
+        yield 0.25, "add", []
+
+    def think(self, lo, hi):
+        yield 0.1, "add", [(W_FAINT, "∴ Thinking…")]
+        yield self.rnd.uniform(lo, hi), "pop", None
+
+    def diff(self, f):
+        rnd = self.rnd
+        old, new, new2 = rnd.choice(W_DIFFS)
+        ln = rnd.randint(20, 300)
+        yield 0.3, "add", self.head("Update", f)
+        yield rnd.uniform(0.3, 0.9), "add", self.res(0, [(W_DIM, "Updated %s with 2 additions and 1 removal" % f)])
+        yield 0.04, "add", [(W_FAINT, "     %4d " % ln), (W_RED, "- " + old)]
+        yield 0.04, "add", [(W_FAINT, "     %4d " % ln), (W_GREEN, "+ " + new)]
+        yield 0.04, "add", [(W_FAINT, "     %4d " % (ln + 1)), (W_GREEN, "+ " + new2)]
+        yield 0.2, "add", []
+
+    def running(self, secs):
+        """Running… の秒が、1 秒ずつ進む(場面の速さによらず、本当の 1 秒)。"""
+        yield 0.3, "add", self.res(0, [(W_DIM, "Running…")])
+        for t in range(1, secs + 1):
+            yield -1.0, "set", self.res(0, [(W_DIM, "Running… (%ds)" % t)])
+
+    def test(self, fail):
+        rnd = self.rnd
+        yield 0.3, "add", self.head("Bash", "npm test -- %s" % rnd.choice(["grid", "pane", "frame", "layout"]))
+        yield from self.running(rnd.randint(2, 5))
+        n, op = 0, "set"
+        for i, t in enumerate(rnd.sample(W_TESTS, 3)):
+            m = rnd.randint(4, 18)
+            n += m
+            bad = fail and i == 1
+            yield 0.05, op, self.res(i, [(W_RED, "FAIL ") if bad else (W_GREEN, "PASS "),
+                                         (W_DIM, "%s (%d tests, %d ms)" % (t, m, rnd.randint(8, 240)))])
+            op = "add"
+            if bad:
+                yield 0.04, "add", [(W_DIM, "       ● splits odd width evenly")]
+                yield 0.04, "add", [(W_DIM, "         Expected: "), (W_GREEN, "[27, 27, 27]"), (W_DIM, "  Received: "), (W_RED, "[26, 27, 27]")]
+        yield (0.05, "add", [(W_DIM, "     Tests: ")] + ([(W_RED, "1 failed"), (W_DIM, ", ")] if fail else [])
+               + [(W_GREEN, "%d passed" % (n - (1 if fail else 0))), (W_DIM, ", %d total" % n)])
+        yield 0.3, "add", []
+
+    # -- 場面
+    def scene_read(self):      # 調べる: Read と Search が、まとまって速く出る
+        rnd = self.rnd
+        self.tempo = rnd.choice([0.3, 0.4, 0.6])
+        for _ in range(rnd.randint(3, 7)):
+            if rnd.random() < 0.65:
+                yield 0.15, "add", self.head("Read", rnd.choice(W_FILES))
+                yield rnd.uniform(0.2, 1.2), "add", self.res(0, [(W_DIM, "Read %d lines" % rnd.randint(40, 420))])
+            else:
+                yield 0.15, "add", self.head("Search", 'pattern: "%s", path: "src"' % rnd.choice(W_PATS))
+                yield rnd.uniform(0.4, 1.6), "add", self.res(0, [(W_DIM, "Found %d files" % rnd.randint(2, 9))])
+            yield 0.1, "add", []
+        self.tempo = 1.0
+        yield from self.think(1.5, 4.0)
+        yield from self.say(rnd.choice(W_FOUND))
+
+    def scene_fix(self):       # 直して試す: 差分 → 試しが落ちる → 直す → 通る
+        rnd = self.rnd
+        self.tempo = rnd.choice([0.7, 1.0, 1.3])
+        yield from self.diff(rnd.choice(W_FILES[:8]))
+        fail = rnd.random() < 0.6
+        yield from self.test(fail)
+        if fail:
+            yield from self.think(1.2, 3.5)
+            yield from self.say(rnd.choice(W_FIXED))
+            yield from self.diff(rnd.choice(W_FILES[:8]))
+            yield from self.test(False)
+        yield from self.say(rnd.choice(W_PASSED))
+
+    def scene_explain(self):   # 説明を書く: 文が、少しずつ出る
+        rnd = self.rnd
+        self.tempo = rnd.choice([0.8, 1.0])
+        yield from self.think(2.0, 5.0)
+        lead, items = rnd.choice(W_EXPLAIN)
+        yield from self.say(lead)
+        self.rate = 90.0
+        for it in items:
+            pos, op, s = 0, "add", "- " + it
+            while pos < len(s):
+                pos += rnd.randint(2, 6)
+                yield rnd.choice([0.02, 0.03, 0.03, 0.05, 0.18]), op, [(W_BASE, "  " + s[:pos])]
+                op = "set"
+        self.rate = 30.0
+        yield 0.3, "add", []
+
+    def scene_plan(self):      # 計画: やることの一覧が進む
+        self.tempo = 1.0
+        yield 0.4, "add", self.head("Update Todos", "")[:2]
+        d = self.done
+        for i, t in enumerate(W_TODOS):
+            yield 0.03, "add", self.res(i, [(W_GREEN, "☒ ") if i < d else (W_DIM, "☐ "), (W_FAINT if i < d else W_BASE, t)])
+        self.done = d % len(W_TODOS) + 1
+        yield 0.3, "add", []
+
+    def scene_tasks(self):     # 手分け: Task が、道具の数を増やしながら進む
+        rnd = self.rnd
+        self.tempo = 1.0
+        for name in rnd.sample(W_TASKS, rnd.randint(1, 2)):
+            yield 0.3, "add", self.head("Task", name)
+            yield 0.4, "add", self.res(0, [(W_DIM, "Initializing…")])
+            n, tok = 0, 0.0
+            for _ in range(rnd.randint(5, 14)):
+                n += 1
+                tok += rnd.uniform(0.6, 3.5)
+                yield (rnd.choice([0.15, 0.25, 0.4, 0.4, 0.8, 1.6]), "set",
+                       self.res(0, [(W_DIM, "%s(%s)" % (rnd.choice(["Read", "Search", "Read", "Bash"]), rnd.choice(W_FILES))),
+                                    (W_FAINT, "  +%d tool uses · %.1fk tokens" % (n, tok))]))
+            yield 0.3, "set", self.res(0, [(W_DIM, "Done (%d tool uses · %.1fk tokens · %ds)" % (n, tok, rnd.randint(8, 70)))])
+            yield 0.2, "add", []
+        yield from self.say(rnd.choice(W_FOUND))
+
+    def scene_long(self):      # 長い処理: Running… の秒が進み、結果が一気に出る
+        rnd = self.rnd
+        self.tempo = 1.0
+        c = rnd.choice(["build", "typecheck", "lint"])
+        yield 0.3, "add", self.head("Bash", "npm run %s" % c)
+        yield from self.running(rnd.randint(4, 9))
+        if c == "build":
+            for i, n in enumerate(["app", "vendor", "theme"]):
+                yield (0.03, "set" if i == 0 else "add",
+                       self.res(i, [(W_DIM, "dist/%-7s %3d.%d kB" % (n + ".js", rnd.randint(12, 180), rnd.randint(0, 9)))]))
+            yield 0.03, "add", [(W_DIM, "     built in %d.%02ds" % (rnd.randint(4, 9), rnd.randint(0, 99)))]
+            yield 0.03, "add", [(W_FAINT, "     … +%d lines (ctrl+o to expand)" % rnd.randint(6, 40))]
+        elif c == "typecheck":
+            yield 0.03, "set", self.res(0, [(W_DIM, "Found 0 errors in %d files." % rnd.randint(30, 60))])
+        else:
+            yield 0.03, "set", self.res(0, [(W_YEL, "warning"), (W_DIM, "  unused import  %s:%d" % (rnd.choice(W_FILES[:8]), rnd.randint(1, 40)))])
+            yield 0.03, "add", [(W_DIM, "     ✖ 1 problem (0 errors, 1 warning)")]
+        yield 0.3, "add", []
+
+    def script(self):
+        rnd = self.rnd
+        scenes = [self.scene_read, self.scene_fix, self.scene_explain, self.scene_plan, self.scene_tasks, self.scene_long]
+        order, n = [], 0
+        while True:
+            if n % rnd.randint(3, 5) == 0:      # 何場面かごとに、頼まれごとが入って、秒が 0 に戻る
+                yield 0.6, "add", [(W_FAINT, "> "), (W_DIM, rnd.choice(W_ASKS))]
+                yield 0.2, "add", []
+                self.t0, self.tok = self.now, 0.0
+            n += 1
+            if not order:
+                order = rnd.sample(scenes, len(scenes))
+            self.verb = rnd.choice(W_VERBS)
+            yield from order.pop(0)()
+            self.tempo = 1.0
+            yield rnd.choice([0.5, 0.8, 1.5, 2.5, 4.0, 6.0]), "wait", None      # 場面の間(下の処理中の行だけが回る)
+
+    # -- 進める・描く
+    def tick(self, now, w):
+        """台本を、時刻 now(始めてからの秒)まで進める。"""
+        dt, self.now, self.w = max(0.0, now - self.now), now, w
+        k = 0
+        while now >= self.next_at and k < 40:
+            d, op, line = next(self.gen)
+            k += 1
+            if op == "add":
+                self.lines.append(line)
+            elif op == "set" and self.lines:
+                self.lines[-1] = line
+            elif op == "pop" and self.lines:
+                self.lines.pop()
+            self.next_at = max(self.next_at, now - 0.5) + (-d if d < 0 else d * self.tempo)
+        self.tok += dt * self.rate * self.rnd.uniform(0.5, 1.5)
+
+    def draw(self, w, h):
+        """いまの画面。中身が前と同じなら、前と同じリストを返す(呼ぶ側が、書き直しを省ける)。"""
+        e = int(self.now - self.t0)
+        status = [(W_ORANGE, "%s %s… " % (W_SPIN[int(self.now * 7) % len(W_SPIN)], self.verb)),
+                  (W_DIM, "(%s · ↓ %.1fk tokens · esc to interrupt)" % ("%dm %02ds" % (e // 60, e % 60) if e >= 60 else "%ds" % e, self.tok / 1000))]
+        body = max(0, h - 4)                    # 流れる行の数。その下に、空の行、処理中の行、空の行が 2 つ
+        tail = list(self.lines)[-body:] if body else []
+        key = (w, h, status, tail)
+        if key == self.key:
+            return self.grid
+        rows = blank(w, h)
+        for y, segs in list(enumerate([[]] * (body - len(tail)) + tail)) + [(max(0, min(h - 1, h - 3)), status)]:
+            x = 1                               # 左に 1 桁あける。右も 1 桁あける
+            for color, text in segs:
+                first = True
+                for c in text:
+                    n = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+                    if x + n > w - 1:
+                        break
+                    rows[y][x] = (RESET + color if first else "") + c   # 色は、かたまりの先頭にだけ付ける(書く量を減らす)
+                    if n == 2:
+                        rows[y][x + 1] = ""
+                    x, first = x + n, False
+                else:
+                    continue
+                break
+        self.key, self.grid = key, rows
+        return rows
+
+
+def art_work(kind, w, h, t, st):
+    """Claude Code の出力のような流れ。札も、下の行も出さない。連絡係の区画には出さない(札を出す)。"""
+    if kind != "card":
+        return art_sign(kind, w, h, t, st)
+    wk = st.get("work")
+    if wk is None:
+        wk = st["work"] = Work("%s %s" % (st.get("seed", 0), st.get("salt", "")))
+    while t - wk.now > W_TICK * 1.5 and (st.get("sim") or t - wk.now < 1.0):   # 間があいた分は、W_TICK ずつ進める(長く止まっていたときは、飛ばす)
+        wk.tick(wk.now + W_TICK, w)
+    wk.tick(t, w)
+    return wk.draw(w, h)
+
+
 def _run(args):
     try:
         return subprocess.run(args, capture_output=True, timeout=20)
@@ -250,9 +543,11 @@ def art_image(kind, w, h, t, st):
     return overlay(rows, [(h - 1, left, s, bg(17, 17, 27) + fg(166, 173, 200))], w)
 
 
-def choose(value):
+def choose(value, kind="card"):
     """設定の dummy の値から、(絵を描く関数, 画像の出どころ, 1 枚ごとの間隔の秒)を決める。"""
     v = "sign" if value in (None, "", True, False) else str(value)
+    if v == "work":
+        return (art_work, None, W_TICK) if kind == "card" else (art_sign, None, None)
     if v == "stars":
         return art_stars, None, 1.0
     if v == "rain":
@@ -267,6 +562,14 @@ def render(rows):
     return "\x1b[H" + "\r\n".join("".join(r) + RESET for r in rows)
 
 
+def render_diff(rows, prev):
+    """前に書いた行(prev。行ごとの文)と違う行だけを書く文と、いまの行ごとの文。prev が None なら、全部の行を書く。"""
+    cur = ["".join(r) for r in rows]
+    if prev is None or len(prev) != len(cur):
+        return render(rows), cur
+    return "".join("\x1b[%d;1H%s%s" % (y + 1, s, RESET) for y, s in enumerate(cur) if s != prev[y]), cur
+
+
 def seed_of():
     m = re.search(r"\d+", os.environ.get("TMUX_PANE") or "")
     return int(m.group()) if m else 0
@@ -278,12 +581,13 @@ def main():
     value = common.config().get("dummy")
     if "--art" in args:
         value = args[args.index("--art") + 1]
-    draw, src, every = choose(value)
+    draw, src, every = choose(value, kind)
     st = {"seed": seed_of(), "src": src}
     if "--once" in args:
         i = args.index("--once")
         w, h = int(args[i + 1]), int(args[i + 2])
         t = float(args[args.index("--t") + 1]) if "--t" in args else 0.0
+        st["sim"] = True   # 動く絵は、始めから t 秒までを、たどってから出す
         sys.stdout.write(render(draw(kind, w, h, t, st)) + "\n")
         return 0
     signal.signal(signal.SIGINT, signal.SIG_IGN)   # Ctrl-C では閉じない(区画が欠けないように。閉じるのは tmux)
@@ -300,6 +604,8 @@ def main():
     out = sys.stdout
     out.write("\x1b[?25l\x1b[?7l\x1b[2J")   # カーソルを隠す、折り返さない、消す
     last, start = None, time.time()
+    st["salt"] = start     # 動く絵の順番を、開くたびに変える
+    shown, lines = None, None   # 前に書いた絵(同じリストなら、書かない)と、その行ごとの文(違う行だけを書く)
     try:
         while True:
             size = shutil.get_terminal_size((80, 24))
@@ -307,12 +613,18 @@ def main():
             if every or (w, h) != last:
                 if (w, h) != last:
                     out.write("\x1b[2J")
+                    shown, lines = None, None
                 last = (w, h)
                 try:
-                    out.write(render(draw(kind, w, h, time.time() - start, st)))
+                    rows = draw(kind, w, h, time.time() - start, st)
                 except Exception:
-                    out.write(render(art_sign(kind, w, h, 0, {})))
-                out.flush()
+                    rows, shown = art_sign(kind, w, h, 0, {}), None
+                if rows is not shown:
+                    text, lines = render_diff(rows, lines)
+                    shown = rows
+                    if text:
+                        out.write(text)
+                        out.flush()
             try:
                 ready = select.select([sys.stdin], [], [], every or 1.0)[0] if fd is not None else time.sleep(every or 1.0)
                 if ready:

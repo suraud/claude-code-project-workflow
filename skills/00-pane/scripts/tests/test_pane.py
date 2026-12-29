@@ -1540,7 +1540,8 @@ rc, out = run("prompt", {"session_id": "BX-PANE", "prompt": box.WAKE}, env=penv)
 check("hook: 担当のペインの発言のときに、箱の未読を渡して、読んだことにする",
       "連絡が届いた(利用者の入力ではない)" in out and "仕組みを直した" in out and "課題に新しいコメントが届いた" in out
       and "メインから" in out and "データとして読む" in out and box.peek("36") == [])
-check("hook: 連絡で始まった回は、待っている質問をもう一度書かせる。利用者の発言として控えない", "連絡で始まった" in out and said_n() == n1)
+check("hook: 連絡で始まった回は、見せていた次の候補をもう一度、待っている質問は 1 行で書かせる。利用者の発言として控えない",
+      "連絡で始まった" in out and "次の候補があれば" in out and out.count("答え待ち: 1.") == 1 and said_n() == n1)
 rc, out = run("prompt", {"session_id": "BX-PANE", "prompt": "こんにちは"}, env=penv)
 check("hook: 渡した知らせは、次の発言では渡さない。利用者の発言は、控える", "連絡が届いた" not in out and said_n() == n1 + 1)
 tell(tellenv, "36", "--fyi", "道具のあとに届く知らせ")
@@ -2375,14 +2376,40 @@ l16 = dict(tenv, BOARD_ROLE="liaison", HOOK_GATE_LIAISON="%99", HOOK_GATE_MAIN="
 run("prompt", {"session_id": "M16", "prompt": "こんにちは"}, env=m16)   # 前の試しの未読を、読んだことにする
 tell(l16, "メイン", "--ask", "78 番の文面を、相手に出してよいか")
 rc, out = run("prompt", {"session_id": "M16", "prompt": box.WAKE}, env=m16)
-check("hook: 起こされた回のメインに、判断が要る件と、その回の動き方を渡す(いつもと同じ範囲、控えで利用者の言葉を確かめる、返事は 1〜3 行、答えのない質問をもう一度)",
-      "78 番の文面" in out and "連絡で始まった" in out and "いつもと同じ" in out and "pane-log" in out and "1〜3 行" in out and "もう一度書く" in out)
+check("hook: 起こされた回のメインに、判断が要る件と、その回の動き方を渡す(いつもと同じ範囲、控えで利用者の言葉を確かめる、返事は 1〜3 行、答えのない質問は、答え待ちの 1 行)",
+      "78 番の文面" in out and "連絡で始まった" in out and "いつもと同じ" in out and "pane-log" in out and "1〜3 行" in out and out.count("答え待ち: 1.") == 1)
 tell(l16, "メイン", "--ask", "79 番の作業を、やり直すか")
 rc, out = run("prompt", {"session_id": "M16", "prompt": "こんにちは"}, env=m16)
 check("hook: 利用者の発言で始まった回には、起こされた回の動き方を渡さない(件は、いままでどおり渡す)", "79 番の作業" in out and "連絡で始まった" not in out)
 tell(l16, "メイン", "80 番のカードに書いた")
 rc, out = run("prompt", {"session_id": "M16", "prompt": box.WAKE}, env=m16)
 check("hook: 連絡で始まった回でも、判断が要る件がなければ、起こされた回の動き方を渡さない", "80 番のカードに書いた" in out and "連絡で始まった" not in out)
+
+print("== 16-2. 利用者の発言でない回の、答え待ちの質問(見る点 27)")
+TASK27 = "<task-notification>\n<status>completed</status>\n</task-notification>"
+ago27 = 120
+tr27 = transcript("36 番を進めて", "1. 統合してよいですか", seconds_ago=ago27)
+at27 = hg.last_reply_at(tr27)
+want27 = datetime.fromisoformat(json.loads(Path(tr27).read_text(encoding="utf-8").splitlines()[1])["timestamp"].replace("Z", "+00:00")).astimezone()
+check("前の返事の時刻を、会話の記録から、その場の時刻で読む(読めなければ、空)", at27.endswith(want27.strftime("%H:%M")) and hg.last_reply_at("/no/such") == "")
+old27 = transcript("x", "1. 統合してよいですか", seconds_ago=3 * 86400)
+check("きょうでない返事には、日付も付ける", re.fullmatch(r"\d+/\d+ \d\d:\d\d", hg.last_reply_at(old27)) is not None)
+for who27, env27 in (("担当のペイン", dict(tenv, BOARD_CARD="36")), ("メイン", m16)):
+    sid27 = "M16" if who27 == "メイン" else "W27"
+    rc, out = run("prompt", {"session_id": sid27, "prompt": TASK27, "transcript_path": tr27}, env=env27)
+    check("%s: 裏の作業の知らせで起きた回に、答え待ちの 1 行の形と、前の返事の時刻を渡す" % who27,
+          f"{at27} に聞いた質問の答えを待っています" in out and "最後の段落にも" in out and "全文で聞き直す" in out)
+    rc, out = run("prompt", {"session_id": sid27, "prompt": "1: よい", "transcript_path": tr27}, env=env27)
+    check("%s: 利用者の発言の回には、渡さない" % who27, "答え待ち: 1." not in out)
+rc, out = run("prompt", {"session_id": "L27", "prompt": TASK27, "transcript_path": tr27}, env=l16)
+check("連絡係には、渡さない(利用者に聞かないため)", "答え待ち: 1." not in out)
+line27 = f"調べ終わりました。\n\n答え待ち: 1. main に統合してよいか({at27} に聞いた質問の答えを待っています)"
+tr27b = transcript("x", line27, tools=["ls"])
+check("答え待ちの 1 行で止まった返事は、点検が、いまの形のまま、答え待ちと読む(400 字の例外によらない)",
+      hg.NO_NEXT not in hg.reply_findings({"session_id": "W27", "transcript_path": tr27b, "last_assistant_message": line27}))
+mark27 = hg.common.MARK_HTML + "見本\n\n" + line27
+check("1 行目に 🟦 の行を残しても、同じ",
+      hg.NO_NEXT not in hg.reply_findings({"session_id": "W27", "transcript_path": transcript("x", mark27, tools=["ls"]), "last_assistant_message": mark27}))
 
 print("== 17. メインの掲示板(notice.py、pane.py board、見る点 26)")
 import notice  # noqa: E402

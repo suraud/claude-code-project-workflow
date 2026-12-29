@@ -107,6 +107,10 @@
      たびに、いまの返事待ち(番号と件名)を 1 行で渡す。答えが出た件を消し忘れると、枠の行に、済んだ問いが残るため。
      同じときに、メインのペインとウィンドウの印を、控えに合わせ直す(メインのペインが替わったあとも、枠に出るように)。
      使わないプロジェクトには、渡さず、tmux にも触れない
+  27. 担当のペインとメインに、利用者の発言でない回(「【連絡】」で始まる文と、裏の作業の知らせ(task-notification)で始まった回)は、
+     まだ答えのない質問の書き方を渡す。中身が同じなら、全文を書かず、「答え待ち: …」の 1 行にする(起きるたびに全文で書き直すと、
+     利用者には、新しく聞かれたのか、前と同じ質問なのかが、見分けられないため)。聞いた時刻を、推測で書かせないように、
+     会話の記録から、前の返事の時刻を読んで添える
 
 ■ プロジェクトだけの点検
   プロジェクトの scripts/pane_local.py(設定の local で替えられる)に、次の名前の関数を置くと、この hook が呼ぶ。
@@ -979,15 +983,44 @@ def box_note(data=None, woke=False):
     log("box", "pane", " / ".join(str(r.get("id")) for r in new), (data or {}).get("session_id"))
     msg = f"【00-pane: 連絡が届いた(利用者の入力ではない)】{NOTE_RULE}\n- " + "\n- ".join(box.line(r) for r in new)
     if woke:
-        msg += ("\nこの回は、連絡で始まった(利用者は、何も言っていない)。前の返事で利用者に聞いていた質問や、見せていた次の候補があれば、"
-                "返事の終わりに、もう一度書く(利用者が、何を待たれているかを見失わないため)。")
+        msg += ("\nこの回は、連絡で始まった(利用者は、何も言っていない)。前の返事で利用者に見せていた次の候補があれば、"
+                "返事の終わりに、もう一度書く(利用者が、何を待たれているかを見失わないため。聞いていた質問は、下の「答え待ち」の行にする)。")
     return msg
 
 
 MAIN_WOKE = ("この回は、連絡で始まった(利用者は、何も言っていない)。してよい範囲は、いつもと同じ: 利用者が了承済みの件と、"
              "聞かずにしてよいと決まっていることは進め、ほかは、質問を書いて止まる。了承済みかは、ペインのやり取りの控え"
-             "(.claude/pane-log/<番号>.jsonl)で、利用者の言葉を確かめる。返事は 1〜3 行にする。前の返事で利用者に聞いていて、"
-             "まだ答えのない質問は、返事の終わりに、もう一度書く(前の報告が上に流れて、読めなくなるため)。\n")
+             "(.claude/pane-log/<番号>.jsonl)で、利用者の言葉を確かめる。返事は 1〜3 行にする"
+             "(前の返事で利用者に聞いていて、まだ答えのない質問は、「答え待ち」の行にする)。\n")
+
+
+def last_reply_at(path):
+    """会話の記録にある、最後の返事の時刻(「16:05」。きょうでなければ、日付も)。読めなければ、空。"""
+    from datetime import datetime
+    ts = None
+    try:
+        for e in _rows(path):
+            c = (e.get("message") or {}).get("content")
+            if (e.get("type") == "assistant" and e.get("timestamp") and not e.get("isSidechain") and isinstance(c, list)
+                    and any(b.get("type") == "text" and (b.get("text") or "").strip() for b in c if isinstance(b, dict))):
+                ts = e["timestamp"]
+        t = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+    except Exception:
+        return ""
+    return t.strftime("%H:%M") if t.date() == datetime.now().date() else "%d/%d %s" % (t.month, t.day, t.strftime("%H:%M"))
+
+
+def wait_note(data):
+    """利用者の発言でない回(連絡、裏の作業の知らせ)に渡す、答え待ちの質問の書き方(見る点 27)。
+    形は、依頼を渡す道具(inbox-send.py の wait_form、WAITING)と同じ。直すときは、両方を直す。"""
+    at = last_reply_at(data.get("transcript_path") or "")
+    return ("【00-pane: 利用者の発言でない回】前の返事で利用者に聞いていて、まだ答えのない質問があれば、中身が同じなら、全文を書かず、"
+            f"返事の終わりに 1 行だけ書く: 「答え待ち: 1. <何の質問か>({at or '<聞いた時刻>'} に聞いた質問の答えを待っています)」。"
+            "番号は、聞いたときのまま。前の返事より前に聞いた質問は、そのときの時刻を書く。最後の段落にも、質問の全文を書かない。"
+            "「利用者へ:」などのあて先の行で聞いた質問も、この行だけにする(あて先の行で書き直すと、相手に、もう一度届く)。"
+            "HTML で聞いている質問は、1 行目の 🟦 の行を残す。"
+            "了承してもらう中身が変わったときは、変わった所を先に 1 句で書き、全文で聞き直す。"
+            "渡された文が、聞き直すように言っている質問は、そのとおりに、全文で聞き直す。\n")
 
 
 def main_box_note(sid=None, woke=False):
@@ -1521,10 +1554,12 @@ def prompt(data):
         pre += more + "\n"
     no = saved_focus(sid)
     pc = pane_card()
+    quiet = woke or (data.get("prompt") or "").lstrip().startswith("<task-notification")  # 利用者の発言でない回
+    if quiet and (pc or is_main(sid)):
+        pre += wait_note(data)
     if pc:
         left_items = my_items(pc)
         todo = next_only(pc)  # 項目のないカードの、「次にやること」の文
-        quiet = woke or (data.get("prompt") or "").lstrip().startswith("<task-notification")  # 利用者の発言でない回
         full, same = role_turn(pc, sid, quiet, todo or "\n".join(open_items(pc)))
         none_left = ("" if left_items or todo else "このカードには、利用者が動ける項目が残っていない。そう報告して止まる(ほかのカードには移らない)。"
                      "「閉じてよい」と報告する前に、このペインで出た、ほかのカードに関わる答え・決定・した事を、連絡係に送ったかを確かめる。")

@@ -100,6 +100,10 @@
      前に渡したときから変わっていなければ、件数だけにする。同じ文の繰り返しで、ペインのコンテキストが早く埋まるのを防ぐ。
      まとめのあとは、SessionStart の hook(pane_hook.py start)が、控えを戻す。登録していないプロジェクトでは、
      10 回ごと・30 分ごとの出し直しだけが効く
+  26. メインの掲示板(pane.py board。しくみは notice.py の先頭)を使うプロジェクト(設定の board が true)では、メインの発言の
+     たびに、いまの返事待ち(番号と件名)を 1 行で渡す。答えが出た件を消し忘れると、枠の行に、済んだ問いが残るため。
+     同じときに、メインのペインとウィンドウの印を、控えに合わせ直す(メインのペインが替わったあとも、枠に出るように)。
+     使わないプロジェクトには、渡さず、tmux にも触れない
 
 ■ プロジェクトだけの点検
   プロジェクトの scripts/pane_local.py(設定の local で替えられる)に、次の名前の関数を置くと、この hook が呼ぶ。
@@ -1555,6 +1559,11 @@ def prompt(data):
             pre += main_box_note(sid, woke)
         except Exception:
             pass
+        try:
+            import notice
+            pre += notice.hook_note()   # 掲示板の返事待ち(設定で選んだプロジェクトだけ。答えが出た件を、消し忘れないように)
+        except Exception as e:
+            common.ERRORS.append(("掲示板の返事待ちを渡せなかった", "%s: %s" % (type(e).__name__, e)))
         try:
             unread = pane_unread()
         except Exception:

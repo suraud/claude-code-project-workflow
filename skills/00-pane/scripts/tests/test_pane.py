@@ -2258,6 +2258,126 @@ tell(l16, "メイン", "80 番のカードに書いた")
 rc, out = run("prompt", {"session_id": "M16", "prompt": box.WAKE}, env=m16)
 check("hook: 連絡で始まった回でも、判断が要る件がなければ、起こされた回の動き方を渡さない", "80 番のカードに書いた" in out and "連絡で始まった" not in out)
 
+print("== 17. メインの掲示板(notice.py、pane.py board、見る点 26)")
+import notice  # noqa: E402
+
+cfg17 = PROJ / ".claude/00-pane.json"
+cfg17_old = cfg17.read_text(encoding="utf-8")
+m17 = dict(os.environ, CLAUDE_CODE_SESSION_ID="M17")
+m17.pop("TMUX_PANE", None)
+board17 = lambda env, *a: subprocess.run([sys.executable, str(PANE), "board", *a], capture_output=True, text=True, env=env)
+subprocess.run([sys.executable, str(HOOK), "main", "on"], env=m17, capture_output=True, text=True)
+x = board17(m17)
+rc, out = run("prompt", {"session_id": "M17", "prompt": "こんにちは"}, env=m17)
+check("掲示板: 設定の board がないプロジェクトでは、命令は断り、hook は何も渡さず、ファイルも作らない",
+      x.returncode == 2 and "使っていない" in x.stdout and "掲示板" not in out and not notice.STATE.exists() and not notice.on())
+cfg17.write_text(json.dumps(dict(json.loads(cfg17_old), board=True), ensure_ascii=False), encoding="utf-8")
+try:
+    t0 = datetime(2026, 12, 29, 10, 12)
+    r1 = notice.change("ask", "紫の色でよいか", now=t0)
+    r2 = notice.change("ask", "紫の色でよいか", now=t0)
+    r3 = notice.change("ask", "止める語は「待って」でよいか #2", now=t0)
+    d17 = notice._load()
+    check("掲示板: 返事待ちに足すと、番号が付く。同じ文は、2 度足さない。文のない命令は、断る",
+          r1[0] and "1 番" in r1[1] and not r2[0] and r3[0] and "2 番" in r3[1] and [r["no"] for r in d17["asks"]] == [1, 2]
+          and notice.change("ask", "  ", now=t0)[0] is False)
+    check("掲示板: 枠に出す 1 行は、件数と件名。# は、全角に替える(tmux が、書式の印に読むため)",
+          notice.line(d17, 80) == "返事待ち 2 件: 紫の色でよいか ・ 止める語は「待って」でよいか ＃2")
+    check("掲示板: 幅に入りきらない分は「ほか N 件」。1 件も入らない幅では、件数だけ。返事待ちがなければ、空",
+          notice.line(d17, 42) == "返事待ち 2 件: 紫の色でよいか ・ ほか 1 件" and notice.line(d17, 41) == "返事待ち 2 件"
+          and notice.line({"asks": []}, 80) == "" and notice.cells("返事a") == 5)
+    long17 = {"asks": [{"no": 1, "text": "あ" * 60, "at": ""}]}
+    check("掲示板: 長い件名は、枠の行では切る", notice.line(long17, 200) == "返事待ち 1 件: " + "あ" * notice.ITEM_MAX + "…")
+    a1 = notice.change("answered", "1", "よい", now=t0 + timedelta(minutes=5))
+    a2 = notice.change("answered", "9", now=t0)
+    r4 = notice.change("ask", "並びは、いまのままでよいか", now=t0 + timedelta(minutes=6))
+    d17 = notice._load()
+    check("掲示板: 答えが出た件を消すと、片づいたことに 1 行残る。ない番号は、何も消さない。消えた番号は、使い回さない",
+          a1[0] and not a2[0] and "ない" in a2[1] and [r["no"] for r in d17["asks"]] == [2, 3] and "3 番" in r4[1]
+          and d17["done"][-1]["text"] == "「1. 紫の色でよいか」→ よい")
+    w1 = notice.change("wait", "相手の返事(見本)", now=t0)
+    notice.change("wait", "裏の試し", now=t0)
+    w2 = notice.change("unwait", "w1", now=t0)
+    notice.change("done", "カード 5 番: 案が決まった", now=t0 + timedelta(minutes=7))
+    d17 = notice._load()
+    view17 = notice.VIEW.read_text(encoding="utf-8")
+    check("掲示板: 待っているものを足す・消す、片づいたことを足す",
+          w1[0] and w2[0] and [r["text"] for r in d17["waits"]] == ["裏の試し"] and len(d17["done"]) == 2)
+    check("掲示板: 読むためのファイルを、書き換えるたびに作り直す(3 つの節。片づいたことは、新しい順)",
+          "■ 返事待ち(2 件)" in view17 and "  2. 止める語は「待って」でよいか #2(12/29 10:12 に聞いた)" in view17
+          and "■ 待っているもの" in view17 and "  - 裏の試し(12/29 10:12 から)" in view17
+          and view17.index("10:19 カード 5 番") < view17.index("10:17 「1. 紫の色でよいか」→ よい") and PROJ.name in view17)
+    rc, out = run("prompt", {"session_id": "M17", "prompt": "こんにちは"}, env=m17)
+    check("hook: 掲示板を使うプロジェクトでは、メインに、発言のたびに、いまの返事待ち(番号と件名)と、消し方・足し方を渡す",
+          "掲示板の返事待ち(2 件" in out and "2) 止める語は「待って」でよいか #2 3) 並びは、いまのままでよいか" in out
+          and "board answered <番号>" in out and "board ask" in out)
+    rc, out = run("prompt", {"session_id": "P17", "prompt": "こんにちは"}, env=dict(m17, CLAUDE_CODE_SESSION_ID="P17", BOARD_CARD="36"))
+    check("hook: 担当のペインには、掲示板の返事待ちを渡さない", "掲示板" not in out)
+    x1 = board17(dict(m17, BOARD_CARD="36"), "ask", "担当のペインの問い")
+    x2 = board17(dict(m17, BOARD_ROLE="liaison"), "ask", "連絡係の問い")
+    x3 = board17(m17)
+    x4 = board17(m17, "answered")
+    check("pane.py board: 担当のペインと連絡係は、書き換えられない。引数がなければ、いまの掲示板を番号つきで出す。引数が足りなければ、使い方を出す",
+          x1.returncode == 2 and x2.returncode == 2 and "メインのセッションだけ" in x1.stdout and len(notice._load()["asks"]) == 2
+          and x3.returncode == 0 and "  3. 並びは、いまのままでよいか" in x3.stdout and "main-board.md" in x3.stdout
+          and x4.returncode == 2 and "使い方" in x4.stdout)
+    x = board17(m17, "answered", "2", "「待って」でよい")
+    check("pane.py board answered: 命令で消すと、残りの掲示板を出す", x.returncode == 0 and "2 番を消し" in x.stdout and "返事待ち(1 件" in x.stdout)
+
+    calls17 = []
+
+    def tmux17(*a):
+        calls17.append(a)
+        return (0, "100\tメイン") if a[0] == "display-message" else (0, "")
+
+    old_pane = os.environ.get("TMUX_PANE")
+    os.environ["TMUX_PANE"] = "%7"
+    box.tmux = tmux17
+    try:
+        notice.change("ask", "色は、紫でよいか", now=t0 + timedelta(minutes=9))
+        set17 = [a for a in calls17 if a[0] == "set-option"]
+        check("掲示板: 書き換えるたびに、メインのペインに枠の 1 行の印、ウィンドウに、読むためのファイルの場所の印を付ける",
+              ("set-option", "-p", "-t", "%7", notice.ASK, "返事待ち 2 件: 並びは、いまのままでよいか ・ 色は、紫でよいか") in set17
+              and ("set-option", "-w", "-t", "%7", notice.FILE, str(notice.VIEW)) in set17)
+        for no in ("3", "4"):
+            notice.change("answered", no, now=t0 + timedelta(minutes=10))
+        calls17.clear()
+        notice.mark()
+        check("掲示板: 返事待ちがなくなったら、枠の印を外す(ファイルの場所の印は、残す)",
+              ("set-option", "-p", "-u", "-t", "%7", notice.ASK) in calls17 and ("set-option", "-w", "-t", "%7", notice.FILE, str(notice.VIEW)) in calls17)
+        os.environ["TMUX_PANE"] = "%7; kill-server"
+        calls17.clear()
+        notice.mark()
+        check("掲示板: ペインの番号でない値には、印を付けない", calls17 == [])
+        os.environ["TMUX_PANE"] = "%7"
+        cfg17.write_text(cfg17_old, encoding="utf-8")
+        calls17.clear()
+        notice.mark()
+        check("掲示板: 設定を切ったあとは、印を両方とも外す",
+              calls17 == [("set-option", "-p", "-u", "-t", "%7", notice.ASK), ("set-option", "-w", "-u", "-t", "%7", notice.FILE)])
+        cfg17.write_text(json.dumps(dict(json.loads(cfg17_old), board=True), ensure_ascii=False), encoding="utf-8")
+    finally:
+        box.tmux = real_tmux
+        if old_pane is None:
+            os.environ.pop("TMUX_PANE", None)
+        else:
+            os.environ["TMUX_PANE"] = old_pane
+    rc, out = run("prompt", {"session_id": "M17", "prompt": "こんにちは"}, env=m17)
+    check("hook: 返事待ちがないときは、「ない」と、足し方だけを渡す", "掲示板の返事待ち】ない。" in out and "board ask" in out and "answered" not in out)
+    notice.change("wait", "年をまたぐ待ち", now=t0)
+    notice.change("ask", "次の日の問い", now=t0 + timedelta(days=1))
+    d17 = notice._load()
+    check("掲示板: 日が変わると、前の日の片づいたことを消す。返事待ちが残っていなければ、番号を 1 から振り直す(待っているものは、残る)",
+          d17["done"] == [] and [r["no"] for r in d17["asks"]] == [1] and [r["text"] for r in d17["waits"]] == ["裏の試し", "年をまたぐ待ち"])
+    notice.STATE.write_text("こわれた", encoding="utf-8")
+    check("掲示板: 控えが読めなければ、空の掲示板として扱う(止まらない)", notice._load() == {"asks": [], "waits": [], "done": []} and notice.summary().startswith("返事待ち(0 件"))
+finally:
+    cfg17.write_text(cfg17_old, encoding="utf-8")
+    for f17 in (notice.STATE, notice.VIEW):
+        with contextlib.suppress(OSError):
+            f17.unlink()
+    subprocess.run([sys.executable, str(HOOK), "main", "off"], env=m17, capture_output=True, text=True)
+
 print("== 決まった並び(layout.py、dummy.py)")
 import layout as lay  # noqa: E402
 import dummy as dm  # noqa: E402

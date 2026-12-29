@@ -87,6 +87,11 @@
         空いている区画には、ダミーのペイン(dummy.py)を置く。別のタブなどで開いている連絡係と担当のペインは、区画に入れる
         (ペインの中の会話は、そのまま続く)。区画の大きさも、決まった大きさに直す。何度実行してもよい
       - 設定に card_style、dummy_style があれば、下の段の担当のペインと、空きの区画に、地の色を付ける
+  pane.py board [ask '<問いの件名>' | answered <番号> ['<答えを 1 句で>'] | wait '<待っているもの>' | unwait <番号> | done '<片づいたこと>']
+      - メインの掲示板(返事待ち、待っているもの、片づいたこと)を出す・書き換える。メインだけが使う(しくみは notice.py の先頭)。
+        設定の board が true のプロジェクトだけ。引数がなければ、いまの掲示板を、番号つきで出す
+      - 書き換えるたびに、メインのペインに印 @board_ask(枠に出す 1 行。返事待ちがなければ、外す)、メインのウィンドウに
+        印 @board_notice(読むためのファイルの場所)を付け直す。枠に出すのと、キーで重ねて出すのは、tmux の設定の側
 
 BOARD_CARD があるセッション(担当のペイン)で変わること:
   - card.py は、そのカードだけを書ける。続けて実行する board-check.py は、そのカードの課題だけを確かめる
@@ -1102,6 +1107,9 @@ def main():
     sub.add_parser("layout", help="メインのウィンドウを、決まった並びにする")
     gd = sub.add_parser("guide", help="進め方の文書(pane.md)のうち、担当のペインに要る章だけを出す")
     gd.add_argument("kind", nargs="?", choices=["judge", "request"], help="判断だけのペイン、依頼のペインの節も出す")
+    bd = sub.add_parser("board", help="メインの掲示板(返事待ち、待っているもの、片づいたこと)を出す・書き換える。メインだけ")
+    bd.add_argument("what", nargs="?", choices=["ask", "answered", "wait", "unwait", "done"])
+    bd.add_argument("args", nargs="*")
     lz = sub.add_parser("liaison", help="連絡係のペインを開く・閉じる")
     lz.add_argument("what", choices=["open", "close"])
     lz.add_argument("--model", default=None)
@@ -1120,6 +1128,13 @@ def main():
     if a.cmd == "guide":
         sys.stdout.write(guide_text(a.kind))
         return 0
+    if a.cmd == "board":
+        if os.environ.get("BOARD_CARD") or common.is_liaison():
+            print("メインの掲示板を書き換えるのは、メインのセッションだけ(このペインは、%s)"
+                  % ("連絡係" if common.is_liaison() else "カード %s 番の担当" % os.environ["BOARD_CARD"]))
+            return 2
+        import notice
+        return notice.command(a.what, a.args)
     if a.cmd == "liaison":
         return liaison_open(a.command, a.model, a.effort) if a.what == "open" else liaison_close()
     if a.cmd == "open":
